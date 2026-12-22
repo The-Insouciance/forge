@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  formatting:
+    name: Formatting
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  native:
+    name: Native / ${{ matrix.platform }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux x64
+            image: ubuntu-24.04
+            arch: X64
+            target: x86_64-unknown-linux-gnu
+          - platform: Linux ARM64
+            image: ubuntu-24.04-arm
+            arch: ARM64
+            target: aarch64-unknown-linux-gnu
+          - platform: macOS x64
+            image: macos-15-intel
+            arch: X64
+            target: x86_64-apple-darwin
+          - platform: macOS ARM64
+            image: macos-15
+            arch: ARM64
+            target: aarch64-apple-darwin
+          - platform: Windows x64
+            image: windows-2025
+            arch: X64
+            target: x86_64-pc-windows-msvc
+          - platform: Windows ARM64
+            image: windows-11-arm
+            arch: ARM64
+            target: aarch64-pc-windows-msvc
+    env:
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      RUST_TARGET: ${{ matrix.target }}
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Verify runner architecture and Rust host
+        run: |
+          printf 'Runner architecture: %s (expected %s)\n' "$RUNNER_ARCH" "$EXPECTED_ARCH"
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+
+          rust_info=$(rustc --version --verbose | tr -d '\r')
+          printf '%s\nTarget: %s\n' "$rust_info" "$RUST_TARGET"
+          release=$(awk -F '"' '/^channel[[:space:]]*=/ { print $2 }' rust-toolchain.toml)
+          [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fx "release: $release" <<< "$rust_info"
+          grep -Fx "host: $RUST_TARGET" <<< "$rust_info"
+      - name: Lint with Clippy
+        run: cargo clippy --locked --all-targets --all-features --target "$RUST_TARGET" -- -D warnings
+      - name: Run tests
+        run: cargo test --locked --all-features --target "$RUST_TARGET"
+      - name: Build release executable
+        run: cargo build --locked --release --target "$RUST_TARGET"
+      - name: Run native release executable
+        run: |
+          binary="./$CARGO_TARGET_DIR/$RUST_TARGET/release/forge"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            binary="$binary.exe"
+          fi
+          "$binary" --help
+          "$binary" --version
