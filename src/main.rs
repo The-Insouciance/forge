@@ -1,21 +1,30 @@
 mod discovery;
+mod filesystem;
+mod manifest;
+mod requirements;
 
 use std::env;
 use std::ffi::OsString;
+use std::fmt;
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use discovery::{Ecosystem, EcosystemObservation, Observation, SkipReason};
+use discovery::{Ecosystem, EcosystemObservation, Observation};
+use filesystem::{CARGO_MANIFEST, SkipReason};
+use manifest::{Manifest, ManifestError};
+use requirements::{InterpretationError, RUST_VERSION_SOURCE, Requirement};
 
 const HELP: &str = "\
 Forge — development environment diagnostics
 
 Usage: forge [OPTION]
        forge inspect [DIRECTORY]
+       forge requirements [DIRECTORY]
 
 Commands:
   inspect        Identify candidate project ecosystems
+  requirements   Report explicitly declared project requirements
 
 Options:
   -h, --help     Print help
@@ -31,13 +40,34 @@ Defaults to the current directory. Project requirements are not evaluated.
 Options:
   -h, --help     Print help
 ";
+const REQUIREMENTS_HELP: &str = "\
+Usage: forge requirements [DIRECTORY]
+       forge requirements -- DIRECTORY
+
+Report the package's declared minimum Rust version from Cargo.toml in DIRECTORY.
+Defaults to the current directory. The local environment is not evaluated.
+
+Options:
+  -h, --help     Print help
+";
 const VERSION: &str = concat!("forge ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn main() -> ExitCode {
     let mut arguments = env::args_os().skip(1);
     let argument = arguments.next();
-    if argument.as_deref().is_some_and(|arg| arg == "inspect") {
-        return inspect_command(arguments);
+    match argument.as_deref() {
+        Some(arg) if arg == "inspect" => {
+            return directory_command(arguments, "inspect", INSPECT_HELP, inspect_command);
+        }
+        Some(arg) if arg == "requirements" => {
+            return directory_command(
+                arguments,
+                "requirements",
+                REQUIREMENTS_HELP,
+                requirements_command,
+            );
+        }
+        _ => {}
     }
 
     let output = match (argument.as_deref(), arguments.next()) {
@@ -52,13 +82,18 @@ fn main() -> ExitCode {
     write_stdout(output)
 }
 
-fn inspect_command(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
+fn directory_command(
+    mut arguments: impl Iterator<Item = OsString>,
+    command: &str,
+    help: &str,
+    run: fn(&Path) -> ExitCode,
+) -> ExitCode {
     let first = arguments.next();
     let second = arguments.next();
     let root = match (first.as_deref(), second.as_deref()) {
         (None, None) => Path::new("."),
         (Some(flag), None) if flag == "-h" || flag == "--help" => {
-            return write_stdout(INSPECT_HELP);
+            return write_stdout(help);
         }
         (Some(flag), Some(path))
             if flag == "--" && !path.is_empty() && arguments.next().is_none() =>
@@ -71,14 +106,17 @@ fn inspect_command(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
         _ => {
             return match writeln!(
                 io::stderr(),
-                "forge inspect: unsupported arguments; see forge inspect --help"
+                "forge {command}: unsupported arguments; see forge {command} --help"
             ) {
                 Ok(()) => ExitCode::from(2),
                 Err(_) => ExitCode::FAILURE,
             };
         }
     };
+    run(root)
+}
 
+fn inspect_command(root: &Path) -> ExitCode {
     match discovery::inspect(root) {
         Ok(inspection) => report_inspection(&mut io::stdout().lock(), &inspection),
         Err(error) => {
@@ -89,6 +127,98 @@ fn inspect_command(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
             );
             ExitCode::FAILURE
         }
+    }
+}
+
+fn requirements_command(root: &Path) -> ExitCode {
+    let root = match filesystem::resolve_root(root) {
+        Ok(root) => root,
+        Err(error) => {
+            return requirements_error(format_args!(
+                "cannot inspect directory: {}",
+                error_label(error)
+            ));
+        }
+    };
+    match manifest::read(&root) {
+        Ok(Manifest::Missing) => write_requirement_report(format_args!(
+            "{CARGO_MANIFEST} is missing; no Rust requirement was read."
+        )),
+        Ok(Manifest::Skipped(reason)) => write_requirement_report(format_args!(
+            "Skipped {CARGO_MANIFEST}: {}.",
+            skip_label(&reason)
+        )),
+        Ok(Manifest::Contents(contents)) => match requirements::interpret(&contents) {
+            Ok(requirement) => report_requirement(&requirement),
+            Err(error) => requirements_error(format_args!(
+                "{CARGO_MANIFEST}: {}",
+                interpretation_error_label(error)
+            )),
+        },
+        Err(ManifestError::TooLarge) => requirements_error(format_args!(
+            "{CARGO_MANIFEST}: {}",
+            interpretation_error_label(InterpretationError::TooLarge)
+        )),
+        Err(ManifestError::Inaccessible(error)) => requirements_error(format_args!(
+            "cannot read {CARGO_MANIFEST}: {}",
+            error_label(error)
+        )),
+    }
+}
+
+fn report_requirement(requirement: &Requirement) -> ExitCode {
+    let requirements::SourceField { file, field } = RUST_VERSION_SOURCE;
+    match requirement {
+        Requirement::Rust(minimum) => write_requirement_report(format_args!(
+            "Declared requirements:\n  Rust >= {}\n    Source: {} {}",
+            minimum.version, minimum.source.file, minimum.source.field
+        )),
+        Requirement::NotDeclared => write_requirement_report(format_args!(
+            "No explicit Rust requirement in {file} {field}."
+        )),
+        Requirement::VirtualWorkspace => write_requirement_report(format_args!(
+            "{file} is a virtual workspace manifest; no package Rust requirement was read."
+        )),
+        Requirement::Inherited => write_requirement_report(format_args!(
+            "{file} {field} uses workspace inheritance; Forge does not resolve it."
+        )),
+        Requirement::UnsupportedVersion => write_requirement_report(format_args!(
+            "{file} {field} uses unsupported version syntax."
+        )),
+    }
+}
+
+fn write_requirement_report(report: fmt::Arguments<'_>) -> ExitCode {
+    let mut output = io::stdout().lock();
+    if write_requirement_output(&mut output, report).is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        requirements_error(format_args!("cannot write report"))
+    }
+}
+
+fn write_requirement_output(output: &mut impl Write, report: fmt::Arguments<'_>) -> io::Result<()> {
+    writeln!(
+        output,
+        "{report}\n\nLocal environment has not been evaluated."
+    )?;
+    output.flush()
+}
+
+fn requirements_error(message: fmt::Arguments<'_>) -> ExitCode {
+    let _ = writeln!(io::stderr(), "forge requirements: {message}");
+    ExitCode::FAILURE
+}
+
+fn interpretation_error_label(error: InterpretationError) -> &'static str {
+    match error {
+        InterpretationError::TooLarge => "manifest exceeds 1 MiB",
+        InterpretationError::TooComplex => "TOML exceeds the parsing limits",
+        InterpretationError::InvalidUtf8 => "manifest is not UTF-8",
+        InterpretationError::InvalidToml => "malformed TOML",
+        InterpretationError::InvalidPackage => "[package] must be a table",
+        InterpretationError::InvalidWorkspace => "[workspace] must be a table",
+        InterpretationError::InvalidRustVersion => "invalid [package].rust-version declaration",
     }
 }
 
@@ -149,16 +279,7 @@ fn write_inspection(
 
     let markers = inspection.iter().flat_map(|group| &group.markers);
     let skipped = markers.clone().filter_map(|marker| match marker.state {
-        Observation::Skipped(ref reason) => {
-            let label = match reason {
-                SkipReason::Symlink => "symbolic link",
-                #[cfg(windows)]
-                SkipReason::ReparsePoint => "Windows reparse point",
-                SkipReason::Directory => "directory",
-                SkipReason::UnsupportedFileType => "unsupported file type",
-            };
-            Some((marker.name, label))
-        }
+        Observation::Skipped(ref reason) => Some((marker.name, skip_label(reason))),
         _ => None,
     });
     write_notes(output, "Skipped markers", skipped)?;
@@ -171,6 +292,16 @@ fn write_inspection(
     writeln!(output, "Project requirements have not been evaluated.")?;
     output.flush()?;
     Ok(!incomplete)
+}
+
+fn skip_label(reason: &SkipReason) -> &'static str {
+    match reason {
+        SkipReason::Symlink => "symbolic link",
+        #[cfg(windows)]
+        SkipReason::ReparsePoint => "Windows reparse point",
+        SkipReason::Directory => "directory",
+        SkipReason::UnsupportedFileType => "unsupported file type",
+    }
 }
 
 fn write_notes(

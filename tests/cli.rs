@@ -34,6 +34,10 @@ impl Fixture {
     fn inspect(&self) -> Output {
         forge().arg("inspect").arg(&self.0).output().unwrap()
     }
+
+    fn requirements(&self) -> Output {
+        forge().arg("requirements").arg(&self.0).output().unwrap()
+    }
 }
 
 impl Drop for Fixture {
@@ -68,6 +72,7 @@ fn help_flags_succeed_on_stdout() {
         assert!(help.contains("-h, --help"));
         assert!(help.contains("-V, --version"));
         assert!(help.contains("inspect"));
+        assert!(help.contains("requirements"));
     }
 }
 
@@ -478,10 +483,14 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
     };
     match fs::create_dir(&path) {
         Ok(()) => {
-            fs::write(path.join("Cargo.toml"), b"").unwrap();
+            fs::write(path.join("Cargo.toml"), RUST_MANIFEST).unwrap();
             assert_inspection(
-                forge().arg("inspect").arg(path).output().unwrap(),
+                forge().arg("inspect").arg(&path).output().unwrap(),
                 "Detected candidate ecosystems:\n  Rust:\n    - Cargo.toml\n",
+            );
+            assert_requirement_report(
+                forge().arg("requirements").arg(path).output().unwrap(),
+                DECLARED_RUST,
             );
         }
         Err(error) if rejects_name(&error) => {
@@ -492,18 +501,393 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                 "The fixture filesystem rejected the non-Unicode directory name; checking only CLI path handling"
             )
             .unwrap();
-            let output = forge().arg("inspect").arg(path).output().unwrap();
-            assert_eq!(output.status.code(), Some(1));
-            assert!(output.stdout.is_empty());
-            assert!(
-                output
-                    .stderr
-                    .starts_with(b"forge inspect: cannot inspect directory: ")
-            );
-            assert!(output.stderr.is_ascii());
+            for command in ["inspect", "requirements"] {
+                let output = forge().arg(command).arg(&path).output().unwrap();
+                assert_eq!(output.status.code(), Some(1));
+                assert!(output.stdout.is_empty());
+                let prefix = format!("forge {command}: cannot inspect directory: ");
+                assert!(output.stderr.starts_with(prefix.as_bytes()));
+                assert!(output.stderr.is_ascii());
+            }
         }
         Err(error) => panic!("could not create non-Unicode fixture: {error}"),
     }
+}
+
+const RUST_MANIFEST: &[u8] =
+    b"[package]\nname = 'fixture'\nversion = '9.0.0'\nrust-version = '1.85'";
+const DECLARED_RUST: &str =
+    "Declared requirements:\n  Rust >= 1.85.0\n    Source: Cargo.toml [package].rust-version";
+const NO_RUST: &str = "No explicit Rust requirement in Cargo.toml [package].rust-version.";
+const MISSING_MANIFEST: &str = "Cargo.toml is missing; no Rust requirement was read.";
+
+fn assert_requirement_report(output: Output, expected: &str) {
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!("{expected}\n\nLocal environment has not been evaluated.\n").as_bytes()
+    );
+}
+
+fn assert_requirement_error(output: Output, expected: &str) {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        format!("forge requirements: {expected}\n").as_bytes()
+    );
+}
+
+#[test]
+fn requirements_default_and_explicit_directory_use_the_same_contract() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("-package")).unwrap();
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    fixture.write("-package/Cargo.toml", b"");
+    assert_requirement_report(fixture.requirements(), DECLARED_RUST);
+    let mut command = forge();
+    command.arg("requirements").current_dir(&fixture.0);
+    assert_requirement_report(command.output().unwrap(), DECLARED_RUST);
+    assert_requirement_report(command.args(["--", "-package"]).output().unwrap(), NO_RUST);
+}
+
+#[test]
+fn requirements_help_and_invalid_usage_keep_streams_separate() {
+    for flag in ["-h", "--help"] {
+        let output = forge().args(["requirements", flag]).output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let help = str::from_utf8(&output.stdout).unwrap();
+        assert!(help.contains("Usage: forge requirements [DIRECTORY]"));
+        assert!(help.contains("forge requirements -- DIRECTORY"));
+    }
+    for args in [
+        &["--private\nargument"][..],
+        &["--help", "one"],
+        &["one", "two"],
+        &["--"],
+        &["--", ""],
+        &["--", "one", "two"],
+        &[""],
+    ] {
+        let output = forge().arg("requirements").args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            b"forge requirements: unsupported arguments; see forge requirements --help\n",
+        );
+    }
+}
+
+#[test]
+fn requirements_stop_at_the_selected_manifest_without_running_project_code() {
+    let fixture = Fixture::new();
+    let selected = fixture.0.join("selected");
+    fs::create_dir_all(selected.join("nested")).unwrap();
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    fixture.write("selected/nested/Cargo.toml", RUST_MANIFEST);
+    fixture.write("selected/build.gradle", b"not TOML");
+    fixture.write("selected/CMakeLists.txt", b"not TOML");
+    fixture.write(
+        "selected/rust-toolchain.toml",
+        b"[toolchain]\nchannel = '1.99.0'",
+    );
+    let run = || forge().arg("requirements").arg(&selected).output().unwrap();
+    assert_requirement_report(run(), MISSING_MANIFEST);
+
+    let contents = concat!(
+        "[package]\nname = 'fixture'\nversion = '9.0.0'\nbuild = 'build.rs'\n",
+        "workspace = '..'\nrust-version.workspace = true\n",
+        "[package.metadata]\nsecret = 'dummy-private-value'\n",
+    )
+    .as_bytes();
+    fixture.write("selected/Cargo.toml", contents);
+    fixture.write(
+        "selected/build.rs",
+        b"fn main() { std::fs::write(\"executed\", b\"executed\").unwrap(); }",
+    );
+    let entries = || {
+        let mut entries: Vec<_> = fs::read_dir(&selected)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        entries
+    };
+    let before = entries();
+    let manifest = selected.join("Cargo.toml");
+    let modified = fs::metadata(&manifest).unwrap().modified().unwrap();
+    assert_requirement_report(
+        run(),
+        "Cargo.toml [package].rust-version uses workspace inheritance; Forge does not resolve it.",
+    );
+    assert_eq!(entries(), before);
+    assert_eq!(
+        fs::metadata(&manifest).unwrap().modified().unwrap(),
+        modified
+    );
+    assert_eq!(fs::read(manifest).unwrap(), contents);
+
+    fixture.write(
+        "selected/Cargo.toml",
+        b"[workspace]\nmembers = ['nested']\n[workspace.package]\nrust-version = '9.9'",
+    );
+    assert_requirement_report(
+        run(),
+        "Cargo.toml is a virtual workspace manifest; no package Rust requirement was read.",
+    );
+}
+
+#[test]
+fn requirements_report_malformed_and_unsupported_data_without_disclosure() {
+    let fixture = Fixture::new();
+    for (contents, reason) in [
+        (&b"# \xff"[..], "manifest is not UTF-8"),
+        (
+            b"[package]\nrust-version = '1.85'\nprivate-token = 'malformed",
+            "malformed TOML",
+        ),
+        (
+            b"[package]\nrust-version = 'secret\x1b-value'",
+            "malformed TOML",
+        ),
+        (
+            b"[package]\nrust-version = 'private-token'",
+            "invalid [package].rust-version declaration",
+        ),
+        (b"package = 'private-token'", "[package] must be a table"),
+    ] {
+        fixture.write("Cargo.toml", contents);
+        assert_requirement_error(fixture.requirements(), &format!("Cargo.toml: {reason}"));
+    }
+    fixture.write("Cargo.toml", b"[package]\nrust-version = ' ^1.85'");
+    assert_requirement_report(
+        fixture.requirements(),
+        "Cargo.toml [package].rust-version uses unsupported version syntax.",
+    );
+
+    let missing = fixture.0.join("private-directory");
+    assert_requirement_error(
+        forge().arg("requirements").arg(missing).output().unwrap(),
+        "cannot inspect directory: not found",
+    );
+}
+
+#[test]
+fn requirements_enforce_byte_and_parser_limits() {
+    let fixture = Fixture::new();
+    let mut contents = RUST_MANIFEST.to_vec();
+    contents.extend_from_slice(b"\n#");
+    contents.resize(1024 * 1024, b'x');
+    fixture.write("Cargo.toml", &contents);
+    assert_requirement_report(fixture.requirements(), DECLARED_RUST);
+    contents.push(b'x');
+    fixture.write("Cargo.toml", &contents);
+    assert_requirement_error(fixture.requirements(), "Cargo.toml: manifest exceeds 1 MiB");
+    fixture.write(
+        "Cargo.toml",
+        format!("{}a = 0", "a.".repeat(1_000)).as_bytes(),
+    );
+    assert_requirement_error(
+        fixture.requirements(),
+        "Cargo.toml: TOML exceeds the parsing limits",
+    );
+}
+
+#[test]
+fn requirements_skip_a_directory_named_like_a_manifest() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("Cargo.toml")).unwrap();
+    assert_requirement_report(fixture.requirements(), "Skipped Cargo.toml: directory.");
+}
+
+#[cfg(unix)]
+#[test]
+fn requirements_accept_root_aliases_but_skip_manifest_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    let selected = fixture.0.join("selected");
+    let alias = fixture.0.join("alias");
+    fs::create_dir(&selected).unwrap();
+    fixture.write("selected/Cargo.toml", RUST_MANIFEST);
+    symlink(&selected, &alias).unwrap();
+    let run = || forge().arg("requirements").arg(&alias).output().unwrap();
+    assert_requirement_report(run(), DECLARED_RUST);
+    fixture.write("outside.toml", RUST_MANIFEST);
+
+    let manifest = selected.join("Cargo.toml");
+    fs::remove_file(&manifest).unwrap();
+    for name in ["outside.toml", "missing.toml"] {
+        symlink(fixture.0.join(name), &manifest).unwrap();
+        assert_requirement_report(run(), "Skipped Cargo.toml: symbolic link.");
+        fs::remove_file(&manifest).unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn bounded_output(mut command: Command) -> Output {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("requirements blocked on a special-file fixture");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn requirements_skip_sockets_and_fifos_without_blocking() {
+    use std::os::unix::net::UnixListener;
+
+    let fixture = Fixture::new_in(Path::new("/tmp"));
+    let path = fixture.0.join("Cargo.toml");
+    let run = || {
+        let mut command = forge();
+        command.arg("requirements").arg(&fixture.0);
+        bounded_output(command)
+    };
+    let socket = UnixListener::bind(&path).unwrap();
+    assert_requirement_report(run(), "Skipped Cargo.toml: unsupported file type.");
+    drop(socket);
+    fs::remove_file(&path).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_requirement_report(run(), "Skipped Cargo.toml: unsupported file type.");
+}
+
+#[cfg(unix)]
+#[test]
+fn requirements_report_manifest_permissions_without_revealing_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    let manifest = fixture.0.join("Cargo.toml");
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&manifest).is_ok() {
+        use std::io::Write as _;
+
+        writeln!(
+            io::stderr().lock(),
+            "Host privileges bypass the Unix permission fixture"
+        )
+        .unwrap();
+        return;
+    }
+    assert_requirement_error(
+        fixture.requirements(),
+        "cannot read Cargo.toml: permission denied",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn requirements_fail_if_stdout_cannot_be_written() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let fixture = Fixture::new();
+    let (reader, writer) = UnixStream::pair().unwrap();
+    drop(reader);
+    let stdout: OwnedFd = writer.into();
+    let output = forge()
+        .arg("requirements")
+        .arg(&fixture.0)
+        .stdout(stdout)
+        .output()
+        .unwrap();
+    assert_requirement_error(output, "cannot write report");
+}
+
+#[cfg(windows)]
+#[test]
+fn requirements_skip_native_windows_manifest_links_when_available() {
+    use std::io::Write as _;
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let fixture = Fixture::new();
+    let selected = fixture.0.join("selected");
+    let alias = fixture.0.join("alias");
+    fs::create_dir(&selected).unwrap();
+    fixture.write("selected/Cargo.toml", RUST_MANIFEST);
+    let link_available = |result: io::Result<()>| match result {
+        Ok(()) => true,
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(1314) =>
+        {
+            writeln!(
+                io::stderr().lock(),
+                "Windows requirements link fixture unavailable: host permission"
+            )
+            .unwrap();
+            false
+        }
+        Err(error) => panic!("cannot create Windows requirements link fixture: {error}"),
+    };
+
+    if link_available(symlink_dir(&selected, &alias)) {
+        assert_requirement_report(
+            forge().arg("requirements").arg(&alias).output().unwrap(),
+            DECLARED_RUST,
+        );
+    }
+    let manifest = selected.join("Cargo.toml");
+    fs::remove_file(&manifest).unwrap();
+    fixture.write("outside.toml", RUST_MANIFEST);
+    for name in ["outside.toml", "missing.toml"] {
+        if link_available(symlink_file(fixture.0.join(name), &manifest)) {
+            assert_requirement_report(
+                forge().arg("requirements").arg(&selected).output().unwrap(),
+                "Skipped Cargo.toml: Windows reparse point.",
+            );
+            fs::remove_file(&manifest).unwrap();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn requirements_report_a_windows_sharing_denial_as_inaccessible() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = Fixture::new();
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    let _locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(fixture.0.join("Cargo.toml"))
+        .unwrap();
+    let output = fixture.requirements();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        output
+            .stderr
+            .starts_with(b"forge requirements: cannot read Cargo.toml: ")
+    );
 }
 
 #[cfg(unix)]

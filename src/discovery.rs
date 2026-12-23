@@ -2,6 +2,10 @@ use std::fs::{self, Metadata};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
+use crate::filesystem::{
+    CARGO_MANIFEST, SkipReason, filesystem_error_kind, resolve_root, skip_reason,
+};
+
 const ECOSYSTEMS: [(Ecosystem, &[&str]); 3] = [
     (
         Ecosystem::Gradle,
@@ -12,7 +16,7 @@ const ECOSYSTEMS: [(Ecosystem, &[&str]); 3] = [
             "settings.gradle.kts",
         ],
     ),
-    (Ecosystem::Rust, &["Cargo.toml"]),
+    (Ecosystem::Rust, &[CARGO_MANIFEST]),
     (Ecosystem::CMake, &["CMakeLists.txt"]),
 ];
 
@@ -20,15 +24,6 @@ pub(crate) enum Ecosystem {
     Gradle,
     Rust,
     CMake,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SkipReason {
-    Symlink,
-    #[cfg(windows)]
-    ReparsePoint,
-    Directory,
-    UnsupportedFileType,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,10 +45,7 @@ pub(crate) struct EcosystemObservation {
 }
 
 pub(crate) fn inspect(root: &Path) -> Result<[EcosystemObservation; ECOSYSTEMS.len()], ErrorKind> {
-    let root = fs::canonicalize(root).map_err(filesystem_error_kind)?;
-    if !fs::metadata(&root).map_err(filesystem_error_kind)?.is_dir() {
-        return Err(ErrorKind::NotADirectory);
-    }
+    let root = resolve_root(root)?;
 
     Ok(ECOSYSTEMS.map(|(ecosystem, names)| EcosystemObservation {
         ecosystem,
@@ -78,65 +70,7 @@ fn classify_marker(metadata: io::Result<Metadata>) -> Observation {
         }
     };
 
-    #[cfg(windows)]
-    if windows::is_reparse_point(&metadata) {
-        return Observation::Skipped(SkipReason::ReparsePoint);
-    }
-
-    let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        Observation::Skipped(SkipReason::Symlink)
-    } else if file_type.is_dir() {
-        Observation::Skipped(SkipReason::Directory)
-    } else if file_type.is_file() {
-        Observation::RegularFile
-    } else {
-        Observation::Skipped(SkipReason::UnsupportedFileType)
-    }
-}
-
-fn filesystem_error_kind(error: io::Error) -> ErrorKind {
-    #[cfg(windows)]
-    if windows::storage_unavailable(&error) {
-        return ErrorKind::NotConnected;
-    }
-    error.kind()
-}
-
-#[cfg(windows)]
-mod windows {
-    use std::fs::Metadata;
-    use std::io;
-    use std::os::windows::fs::MetadataExt;
-
-    pub(super) fn storage_unavailable(error: &io::Error) -> bool {
-        const ERROR_INVALID_DRIVE: i32 = 15;
-        const ERROR_BAD_NETPATH: i32 = 53;
-        const ERROR_BAD_NET_NAME: i32 = 67;
-        // Rust also maps these drive and share errors to NotFound.
-        matches!(
-            error.raw_os_error(),
-            Some(ERROR_INVALID_DRIVE | ERROR_BAD_NETPATH | ERROR_BAD_NET_NAME)
-        )
-    }
-
-    pub(super) fn is_reparse_point(metadata: &Metadata) -> bool {
-        has_reparse_attribute(metadata.file_attributes())
-    }
-
-    fn has_reparse_attribute(attributes: u32) -> bool {
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-
-    #[cfg(test)]
-    #[test]
-    fn reparse_attribute_is_detected_with_or_without_other_attributes() {
-        assert!(has_reparse_attribute(0x0400));
-        assert!(has_reparse_attribute(0x0410));
-        assert!(!has_reparse_attribute(0x0010));
-        assert!(!has_reparse_attribute(0x0800));
-    }
+    skip_reason(&metadata).map_or(Observation::RegularFile, Observation::Skipped)
 }
 
 #[cfg(test)]

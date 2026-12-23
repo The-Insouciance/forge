@@ -1,6 +1,6 @@
 # Forge specification
 
-Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, and bounded project discovery. It does not evaluate requirements or inspect the installed environment.
+Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, and interpretation of an explicitly declared Rust requirement. It does not inspect the installed environment or evaluate whether requirements are met.
 
 ## Project discovery
 
@@ -25,6 +25,24 @@ The report groups recognized markers by ecosystem and lists skipped and unavaila
 | `2` | Invalid command-line usage. |
 
 Reports go to stdout, including partial reports; root and usage errors go to stderr. See the [threat model](threat-model.md) for pathname resolution limitations.
+
+## Rust requirements
+
+`forge requirements [DIRECTORY]` uses the same OS-native directory arguments and root alias policy as `inspect`. It defaults to the current directory, accepts `-- DIRECTORY` for paths beginning with a hyphen, and supports `-h` and `--help`. Unlike `inspect`, it reads contents, but only from a regular, non-reparse `Cargo.toml` directly in the selected directory.
+
+Forge interprets the [Cargo `[package].rust-version` field](https://doc.rust-lang.org/cargo/reference/rust-version.html) as a declared minimum supported compiler version. It accepts a TOML string with one to three dot-separated ASCII decimal components without leading zeroes, each in the range of an unsigned 64-bit integer. The report fills omitted minor and patch components with zero. Operators, wildcards, prerelease identifiers and build metadata are not part of the bare form. Space-padded forms accepted by Cargo's compatibility parser are reported as unsupported.
+
+The report identifies the field and file without printing arbitrary manifest values. Workspace inheritance is recognized but not resolved. A virtual workspace has no package of its own; `[workspace.package]` is not a requirement for all members. Forge does not search parent directories, inspect workspace members, infer a minimum from an edition, interpret Gradle or CMake requirements, or read `rust-toolchain` or `rust-toolchain.toml`. A selected toolchain and a minimum supported compiler are different declarations. Forge does not validate the full Cargo schema or determine whether a package is buildable.
+
+The manifest must be UTF-8; a leading UTF-8 BOM and CRLF are supported. Forge reads at most 1 MiB plus one byte to detect overflow and will not parse an oversized prefix. TOML parsing also limits lexical tokens and structural depth; see the [threat model](threat-model.md#cargo-manifest-input) for details.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | Report completed: declared, not declared, missing manifest, skipped file type, virtual workspace, or recognized unsupported declaration. Missing or skipped input is not evidence that any requirement is met. |
+| `1` | The directory or manifest could not be accessed, relevant data is invalid, a resource limit was exceeded, or output failed. |
+| `2` | Invalid command-line usage. |
+
+Reports go to stdout; errors go to stderr. A manifest that disappears after initial lookup is reported as inaccessible rather than silently counted as missing.
 
 ## Diagnostic boundaries
 
