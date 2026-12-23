@@ -2,9 +2,11 @@
 
 Forge is one Rust package, `insouciance-forge`, with a `forge` binary. The CLI parses OS-native arguments, formats reports, and sets exit statuses. Shared filesystem code resolves directory roots and classifies file types. Discovery returns structured observations from a fixed set of direct metadata lookups. It neither reads manifests nor formats output.
 
-The requirements command uses a separate bounded reader for the fixed `Cargo.toml`. Only after validating the opened file does it return bytes to a pure interpreter. The interpreter reports a typed, declared Rust minimum with fixed file and field provenance, or an explicit absence, unsupported declaration, or data error. Neither the reader nor the interpreter prints output.
+The requirements command opens the selected directory and uses a shared bounded reader for three fixed sources: `Cargo.toml`, the Gradle wrapper properties, and the Gradle daemon JVM properties. The reader checks one component at a time, opens nested entries relative to directory handles, and validates opened files before reading. Each source is read and interpreted independently; a failure does not prevent another source from being read. The resulting observations carry source identity and typed declarations, absences, unsupported states, or errors. The CLI alone formats them and assigns exit statuses.
 
-The TOML reader uses only the parsing features of `toml` and the event interface from its companion `toml_parser`. The interpreter uses Cargo's `semver` parser to distinguish valid but unsupported compatibility forms from invalid Rust version declarations. Unix uses `libc` for portable open flags; Windows uses `winapi-util` for a safe handle-type check. All first-party Rust remains free of unsafe code.
+The Cargo interpreter uses only the parsing features of `toml` and the event interface from its companion `toml_parser`. It uses Cargo's `semver` parser to distinguish valid but unsupported compatibility forms from invalid Rust version declarations. The Gradle interpreter uses a separate Java properties parser that validates entries but retains only the effective value for the requested field. The parser handles Latin-1 bytes and Java UTF-16 escape units without a second general-purpose parser dependency.
+
+Unix uses `rustix` with its libc backend for safe `openat` and `fstatat` calls, and `libc` for the macOS search-open flag. Windows uses `fs_at` for safe handle-relative `NtCreateFile` calls and `winapi-util` for disk-handle validation. All first-party Rust remains free of unsafe code.
 
 As diagnostics are introduced, keep these responsibilities separate:
 

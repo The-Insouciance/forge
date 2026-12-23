@@ -5,7 +5,7 @@ use toml_parser::Source;
 use toml_parser::parser::{Event, EventKind, RecursionGuard, parse_document};
 
 use crate::filesystem::CARGO_MANIFEST;
-use crate::manifest::MAX_MANIFEST_BYTES;
+use crate::requirement_input::MAX_INPUT_BYTES;
 
 const MAX_TOML_TOKENS: usize = 65_536;
 const MAX_TOML_DEPTH: usize = 32;
@@ -87,7 +87,7 @@ pub(crate) enum InterpretationError {
 pub(crate) fn interpret(contents: &[u8]) -> Result<Requirement, InterpretationError> {
     use InterpretationError as Error;
 
-    if contents.len() > MAX_MANIFEST_BYTES {
+    if contents.len() > MAX_INPUT_BYTES {
         return Err(Error::TooLarge);
     }
     let text = str::from_utf8(contents).map_err(|_| Error::InvalidUtf8)?;
@@ -388,7 +388,7 @@ mod tests {
             format!("other = [{many_values}]"),
             "\n".repeat(MAX_TOML_TOKENS),
         ] {
-            assert!(manifest.len() < MAX_MANIFEST_BYTES);
+            assert!(manifest.len() < MAX_INPUT_BYTES);
             assert_eq!(interpret(manifest.as_bytes()), Err(Error::TooComplex));
         }
 
