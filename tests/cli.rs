@@ -489,8 +489,14 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                 "Detected candidate ecosystems:\n  Rust:\n    - Cargo.toml\n",
             );
             assert_requirement_report(
-                forge().arg("requirements").arg(path).output().unwrap(),
+                forge().arg("requirements").arg(&path).output().unwrap(),
                 DECLARED_RUST,
+            );
+            fs::create_dir_all(path.join("gradle/wrapper")).unwrap();
+            fs::write(path.join(WRAPPER_PATH), WRAPPER).unwrap();
+            assert_requirement_report(
+                forge().arg("requirements").arg(&path).output().unwrap(),
+                &format!("{DECLARED_RUST}\n{DECLARED_GRADLE}"),
             );
         }
         Err(error) if rejects_name(&error) => {
@@ -945,4 +951,347 @@ fn inspection_returns_status_one_when_output_cannot_be_written() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stderr.is_empty());
+}
+
+const WRAPPER_PATH: &str = "gradle/wrapper/gradle-wrapper.properties";
+const DAEMON_PATH: &str = "gradle/gradle-daemon-jvm.properties";
+const WRAPPER: &[u8] = b"distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip\n";
+const DAEMON: &[u8] = b"# Generated daemon properties\ntoolchainVersion=21\ntoolchainVendor=ADOPTIUM\ntoolchainImplementation=VENDOR_SPECIFIC\ntoolchainUrl.LINUX.AARCH64=https\\://user:dummy-secret@mirror.invalid/path\n";
+const DECLARED_GRADLE: &str = "  Gradle distribution 8.14.3\n    Source: gradle/wrapper/gradle-wrapper.properties distributionUrl";
+const DECLARED_DAEMON: &str = "  Gradle daemon JVM: Java 21\n    Source: gradle/gradle-daemon-jvm.properties toolchainVersion";
+
+fn gradle_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.0.join("gradle/wrapper")).unwrap();
+    fixture
+}
+
+fn assert_partial_requirements(output: Output, report: &str, errors: &str) {
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        output.stdout,
+        format!("{report}\n\nLocal environment has not been evaluated.\n").as_bytes()
+    );
+    assert_eq!(output.stderr, errors.as_bytes());
+}
+
+#[test]
+fn requirements_report_gradle_only_and_mixed_projects_in_fixed_order() {
+    let fixture = gradle_fixture();
+    fixture.write(DAEMON_PATH, DAEMON);
+    fixture.write(WRAPPER_PATH, WRAPPER);
+    fixture.write("gradle/wrapper/gradle-wrapper.jar", b"do not open");
+    let paths = [
+        DAEMON_PATH,
+        WRAPPER_PATH,
+        "gradle/wrapper/gradle-wrapper.jar",
+    ];
+    let modified = paths.map(|path| {
+        fs::metadata(fixture.0.join(path))
+            .unwrap()
+            .modified()
+            .unwrap()
+    });
+
+    // Nested requirements do not add markers to the metadata-only command.
+    assert_inspection(fixture.inspect(), NO_ECOSYSTEM);
+    assert_requirement_report(
+        fixture.requirements(),
+        &format!("Declared requirements:\n{DECLARED_GRADLE}\n{DECLARED_DAEMON}"),
+    );
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    assert_requirement_report(
+        fixture.requirements(),
+        &format!("{DECLARED_RUST}\n{DECLARED_GRADLE}\n{DECLARED_DAEMON}"),
+    );
+    for (index, contents) in [DAEMON, WRAPPER, b"do not open"].into_iter().enumerate() {
+        let path = fixture.0.join(paths[index]);
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            modified[index]
+        );
+        assert_eq!(fs::read(path).unwrap(), contents);
+    }
+}
+
+#[test]
+fn requirements_only_use_fixed_gradle_paths_and_distinguish_absences() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.0.join("nested/gradle/wrapper")).unwrap();
+    fixture.write("nested/gradle/wrapper/gradle-wrapper.properties", WRAPPER);
+    fixture.write("nested/gradle/gradle-daemon-jvm.properties", DAEMON);
+    fixture.write("gradle-wrapper.properties", WRAPPER);
+    fixture.write("gradle-daemon-jvm.properties", DAEMON);
+    assert_requirement_report(fixture.requirements(), MISSING_MANIFEST);
+    fs::create_dir(fixture.0.join("gradle")).unwrap();
+    assert_requirement_report(fixture.requirements(), MISSING_MANIFEST);
+    fixture.write(DAEMON_PATH, b"toolchainVendor=ADOPTIUM");
+    fs::create_dir(fixture.0.join("gradle/wrapper")).unwrap();
+    fixture.write(WRAPPER_PATH, b"# no URL");
+    assert_requirement_report(
+        fixture.requirements(),
+        &format!(
+            "No distributionUrl declaration in {WRAPPER_PATH}.\nNo toolchainVersion declaration in {DAEMON_PATH}."
+        ),
+    );
+}
+
+#[test]
+fn requirements_decode_effective_keys_and_report_unsupported_forms_without_disclosure() {
+    let fixture = gradle_fixture();
+    fixture.write(
+        WRAPPER_PATH,
+        b"distributionUrl=https://custom.invalid/dummy-secret\r\n\t! ignored\\\rdistribu\\\r\n tion\\u0055rl : https\\://services.gradle.org/distributions/gradle-8.14.\\u0033-bin.zip",
+    );
+    fixture.write(
+        DAEMON_PATH,
+        b"toolchainVersion=17\ntoolchain\\Version=2\\\r 1",
+    );
+    assert_requirement_report(
+        fixture.requirements(),
+        &format!("Declared requirements:\n{DECLARED_GRADLE}\n{DECLARED_DAEMON}"),
+    );
+
+    fixture.write(
+        WRAPPER_PATH,
+        b"distributionUrl=https://user:dummy-secret@mirror.invalid/gradle-9.0.0-bin.zip",
+    );
+    fixture.write(DAEMON_PATH, b"toolchainVersion=21.0.2+13-LTS");
+    assert_requirement_report(
+        fixture.requirements(),
+        &format!(
+            "{WRAPPER_PATH} distributionUrl is an unsupported distribution declaration.\n{DAEMON_PATH} toolchainVersion uses unsupported JVM version syntax."
+        ),
+    );
+}
+
+#[test]
+fn requirements_keep_successful_sources_on_independent_failures() {
+    let fixture = gradle_fixture();
+    fixture.write("Cargo.toml", b"private-data = 'broken");
+    fixture.write(WRAPPER_PATH, b"distributionUrl=https://services.gradle.org/distributions/gradle-8.14.3-bin.zip\nprivate-data=\\uXX00");
+    fixture.write(DAEMON_PATH, DAEMON);
+    assert_partial_requirements(
+        fixture.requirements(),
+        &format!("Declared requirements:\n{DECLARED_DAEMON}"),
+        &format!(
+            "forge requirements: Cargo.toml: malformed TOML\nforge requirements: {WRAPPER_PATH}: malformed Java properties escape\n"
+        ),
+    );
+
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    fixture.write(WRAPPER_PATH, WRAPPER);
+    fixture.write(DAEMON_PATH, b"toolchainVersion=dummy-secret");
+    assert_partial_requirements(
+        fixture.requirements(),
+        &format!("{DECLARED_RUST}\n{DECLARED_GRADLE}"),
+        &format!("forge requirements: {DAEMON_PATH}: invalid toolchainVersion declaration\n"),
+    );
+
+    fixture.write(DAEMON_PATH, DAEMON);
+    fixture.write(
+        WRAPPER_PATH,
+        b"distributionUrl=https://services.gradle.org/distributions/gradle-dummy-secret-bin.zip",
+    );
+    assert_partial_requirements(
+        fixture.requirements(),
+        &format!("{DECLARED_RUST}\n{DECLARED_DAEMON}"),
+        &format!("forge requirements: {WRAPPER_PATH}: invalid distributionUrl declaration\n"),
+    );
+}
+
+#[test]
+fn requirements_do_not_report_a_declaration_inside_an_ambiguous_continuation() {
+    let fixture = gradle_fixture();
+    fixture.write(DAEMON_PATH, DAEMON);
+    fixture.write(
+        WRAPPER_PATH,
+        b"\\\n# may be property text\\\ndistributionUrl=https://services.gradle.org/distributions/gradle-8.14.3-bin.zip\n",
+    );
+    assert_partial_requirements(
+        fixture.requirements(),
+        &format!("Declared requirements:\n{DECLARED_DAEMON}"),
+        &format!("forge requirements: {WRAPPER_PATH}: ambiguous Java properties continuation\n"),
+    );
+}
+
+#[test]
+fn requirements_enforce_each_gradle_files_size_limit() {
+    let fixture = gradle_fixture();
+    let mut wrapper = WRAPPER.to_vec();
+    wrapper.push(b'#');
+    wrapper.resize(1024 * 1024, b'x');
+    let mut daemon = DAEMON.to_vec();
+    daemon.push(b'#');
+    daemon.resize(1024 * 1024, b'x');
+    fixture.write(WRAPPER_PATH, &wrapper);
+    fixture.write(DAEMON_PATH, &daemon);
+    assert_requirement_report(
+        fixture.requirements(),
+        &format!("Declared requirements:\n{DECLARED_GRADLE}\n{DECLARED_DAEMON}"),
+    );
+
+    wrapper.push(b'x');
+    fixture.write(WRAPPER_PATH, &wrapper);
+    assert_partial_requirements(
+        fixture.requirements(),
+        &format!("Declared requirements:\n{DECLARED_DAEMON}"),
+        &format!("forge requirements: {WRAPPER_PATH}: properties file exceeds 1 MiB\n"),
+    );
+    daemon.push(b'x');
+    fixture.write(DAEMON_PATH, &daemon);
+    let output = fixture.requirements();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, format!("forge requirements: {WRAPPER_PATH}: properties file exceeds 1 MiB\nforge requirements: {DAEMON_PATH}: properties file exceeds 1 MiB\n").as_bytes());
+}
+
+#[test]
+fn requirements_reject_non_directory_parents_and_directory_final_entries() {
+    let fixture = Fixture::new();
+    fixture.write("gradle", b"private path");
+    let output = fixture.requirements();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let reason = "parent is not a traversable directory (unsupported file type)";
+    assert_eq!(output.stderr, format!("forge requirements: cannot read {WRAPPER_PATH}: {reason}\nforge requirements: cannot read {DAEMON_PATH}: {reason}\n").as_bytes());
+
+    fs::remove_file(fixture.0.join("gradle")).unwrap();
+    fs::create_dir_all(fixture.0.join(WRAPPER_PATH)).unwrap();
+    fixture.write(DAEMON_PATH, DAEMON);
+    assert_partial_requirements(
+        fixture.requirements(),
+        &format!("Declared requirements:\n{DECLARED_DAEMON}"),
+        &format!("forge requirements: cannot read {WRAPPER_PATH}: directory\n"),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn requirements_follow_root_aliases_but_not_nested_links() {
+    use std::os::unix::fs::symlink;
+
+    let outside = gradle_fixture();
+    outside.write(DAEMON_PATH, DAEMON);
+    outside.write(WRAPPER_PATH, WRAPPER);
+
+    let fixture = Fixture::new();
+    let alias = fixture.0.join("alias");
+    symlink(&outside.0, &alias).unwrap();
+    assert_requirement_report(
+        forge().arg("requirements").arg(alias).output().unwrap(),
+        &format!("Declared requirements:\n{DECLARED_GRADLE}\n{DECLARED_DAEMON}"),
+    );
+
+    symlink(outside.0.join("gradle"), fixture.0.join("gradle")).unwrap();
+    let result = fixture.requirements();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    let reason = "parent is not a traversable directory (symbolic link)";
+    assert_eq!(result.stderr, format!("forge requirements: cannot read {WRAPPER_PATH}: {reason}\nforge requirements: cannot read {DAEMON_PATH}: {reason}\n").as_bytes());
+
+    fs::remove_file(fixture.0.join("gradle")).unwrap();
+    fs::create_dir(fixture.0.join("gradle")).unwrap();
+    symlink(
+        outside.0.join("gradle/wrapper"),
+        fixture.0.join("gradle/wrapper"),
+    )
+    .unwrap();
+    fixture.write(DAEMON_PATH, DAEMON);
+    assert_partial_requirements(
+        fixture.requirements(),
+        &format!("Declared requirements:\n{DECLARED_DAEMON}"),
+        &format!("forge requirements: cannot read {WRAPPER_PATH}: {reason}\n"),
+    );
+
+    fs::remove_file(fixture.0.join("gradle/wrapper")).unwrap();
+    fs::create_dir(fixture.0.join("gradle/wrapper")).unwrap();
+    symlink(outside.0.join(WRAPPER_PATH), fixture.0.join(WRAPPER_PATH)).unwrap();
+    assert_partial_requirements(
+        fixture.requirements(),
+        &format!("Declared requirements:\n{DECLARED_DAEMON}"),
+        &format!("forge requirements: cannot read {WRAPPER_PATH}: symbolic link\n"),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn requirements_refuse_nested_fifo_and_denied_file_without_losing_cargo() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = gradle_fixture();
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    let path = fixture.0.join(WRAPPER_PATH);
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut command = forge();
+    command.arg("requirements").arg(&fixture.0);
+    assert_partial_requirements(
+        bounded_output(command),
+        DECLARED_RUST,
+        &format!("forge requirements: cannot read {WRAPPER_PATH}: unsupported file type\n"),
+    );
+    fs::remove_file(&path).unwrap();
+    fixture.write(WRAPPER_PATH, WRAPPER);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&path).is_err() {
+        assert_partial_requirements(
+            fixture.requirements(),
+            DECLARED_RUST,
+            &format!("forge requirements: cannot read {WRAPPER_PATH}: permission denied\n"),
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn requirements_reject_nested_windows_junctions() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("outside")).unwrap();
+    fixture.write("outside/gradle-daemon-jvm.properties", DAEMON);
+    // Directory junctions in an NTFS fixture do not require symlink privilege.
+    // Only fixed literals go through cmd; the fixture path is the working directory.
+    let junction = Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J", "gradle", "outside"])
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    assert!(
+        junction.status.success(),
+        "could not create the junction fixture"
+    );
+    let output = fixture.requirements();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let reason = "parent is not a traversable directory (Windows reparse point)";
+    assert_eq!(output.stderr, format!("forge requirements: cannot read {WRAPPER_PATH}: {reason}\nforge requirements: cannot read {DAEMON_PATH}: {reason}\n").as_bytes());
+}
+
+#[cfg(windows)]
+#[test]
+fn requirements_keep_daemon_declaration_when_a_windows_wrapper_open_is_denied() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = gradle_fixture();
+    fixture.write(WRAPPER_PATH, WRAPPER);
+    fixture.write(DAEMON_PATH, DAEMON);
+    let _locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(fixture.0.join(WRAPPER_PATH))
+        .unwrap();
+    let output = fixture.requirements();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, format!("Declared requirements:\n{DECLARED_DAEMON}\n\nLocal environment has not been evaluated.\n").as_bytes());
+    assert!(
+        output
+            .stderr
+            .starts_with(format!("forge requirements: cannot read {WRAPPER_PATH}: ").as_bytes())
+    );
+    assert!(output.stderr.is_ascii());
 }

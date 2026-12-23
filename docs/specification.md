@@ -1,6 +1,6 @@
 # Forge specification
 
-Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, and interpretation of an explicitly declared Rust requirement. It does not inspect the installed environment or evaluate whether requirements are met.
+Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, and interpretation of explicit Rust and Gradle declarations. It does not inspect the installed environment or evaluate whether requirements are met.
 
 ## Project discovery
 
@@ -26,23 +26,45 @@ The report groups recognized markers by ecosystem and lists skipped and unavaila
 
 Reports go to stdout, including partial reports; root and usage errors go to stderr. See the [threat model](threat-model.md) for pathname resolution limitations.
 
-## Rust requirements
+## Declared requirements
 
-`forge requirements [DIRECTORY]` uses the same OS-native directory arguments and root alias policy as `inspect`. It defaults to the current directory, accepts `-- DIRECTORY` for paths beginning with a hyphen, and supports `-h` and `--help`. Unlike `inspect`, it reads contents, but only from a regular, non-reparse `Cargo.toml` directly in the selected directory.
+`forge requirements [DIRECTORY]` uses the same OS-native directory arguments and root alias policy as `inspect`. It defaults to the current directory, accepts `-- DIRECTORY` for paths beginning with a hyphen, and supports `-h` and `--help`. Unlike `inspect`, it reads contents, but only from regular, non-reparse files at these fixed paths relative to the selected root:
 
-Forge interprets the [Cargo `[package].rust-version` field](https://doc.rust-lang.org/cargo/reference/rust-version.html) as a declared minimum supported compiler version. It accepts a TOML string with one to three dot-separated ASCII decimal components without leading zeroes, each in the range of an unsigned 64-bit integer. The report fills omitted minor and patch components with zero. Operators, wildcards, prerelease identifiers and build metadata are not part of the bare form. A non-bare declaration is reported as unsupported only if the whole value passes the compatibility rules of the pinned Cargo version. Malformed values are errors, even if they start with a valid number.
+| File | Field |
+| --- | --- |
+| `Cargo.toml` | `[package].rust-version` |
+| `gradle/wrapper/gradle-wrapper.properties` | `distributionUrl` |
+| `gradle/gradle-daemon-jvm.properties` | `toolchainVersion` |
 
-The report identifies the field and file without printing arbitrary manifest values. Workspace inheritance is recognized but not resolved. A virtual workspace has no package of its own; `[workspace.package]` is not a requirement for all members. Forge does not search parent directories, inspect workspace members, infer a minimum from an edition, interpret Gradle or CMake requirements, or read `rust-toolchain` or `rust-toolchain.toml`. A selected toolchain and a minimum supported compiler are different declarations. Forge does not validate the full Cargo schema or determine whether a package is buildable.
+Forge does not enumerate directories or follow nested links or reparse points. Each file is capped at 1 MiB; the total content read cannot exceed three times 1 MiB plus one overflow-detection byte per file. A file detected as oversized is not interpreted, even if its prefix looks valid. See the [threat model](threat-model.md#requirement-inputs) for details.
 
-The manifest must be UTF-8; a leading UTF-8 BOM and CRLF are supported. Forge reads at most 1 MiB plus one byte to detect overflow and will not parse an oversized prefix. TOML parsing also limits lexical tokens and structural depth; see the [threat model](threat-model.md#cargo-manifest-input) for details.
+Declarations appear on stdout in Cargo, wrapper, daemon order, followed by any notes in the same order. Errors use fixed file names and categories on stderr. A source error does not suppress another source's result. Missing optional Gradle files are silent; if a Gradle source is present or inaccessible, the legacy missing-Cargo note is omitted. Rust-only projects and directories with no supported configuration keep the previous report. When there is only a failure and nothing to report, stdout is empty.
 
 | Exit status | Meaning |
 | --- | --- |
-| `0` | Report completed: declared, not declared, missing manifest, skipped file type, virtual workspace, or recognized unsupported declaration. Missing or skipped input is not evidence that any requirement is met. |
-| `1` | The directory or manifest could not be accessed, relevant data is invalid, a resource limit was exceeded, or output failed. |
+| `0` | Interpretation completed, including absent optional data, an unsupported declaration, or a skipped Cargo file type. |
+| `1` | The root or a relevant input could not be accessed, a Gradle file or intermediate entry had an unsupported type, data was malformed, a resource limit was exceeded, or output failed. |
 | `2` | Invalid command-line usage. |
 
-Reports go to stdout; errors go to stderr. A manifest that disappears after initial lookup is reported as inaccessible rather than silently counted as missing.
+No absence, supported declaration, or skipped result is evidence that a requirement is satisfied.
+
+### Rust requirements
+
+Forge interprets the [Cargo `[package].rust-version` field](https://doc.rust-lang.org/cargo/reference/rust-version.html) as a declared minimum supported compiler version. It accepts a TOML string with one to three dot-separated ASCII decimal components without leading zeroes, each in the range of an unsigned 64-bit integer. The report fills omitted minor and patch components with zero. Operators, wildcards, prerelease identifiers and build metadata are not part of the bare form. A non-bare declaration is reported as unsupported only if the whole value passes the compatibility rules of the pinned Cargo version. Malformed values are errors, even if they start with a valid number.
+
+The report identifies the field and file without printing arbitrary manifest values. Workspace inheritance is recognized but not resolved. A virtual workspace has no package of its own; `[workspace.package]` is not a requirement for all members. Forge does not search parent directories, inspect workspace members, infer a minimum from an edition, or read `rust-toolchain` or `rust-toolchain.toml`. A selected toolchain and a minimum supported compiler are different declarations. Forge does not validate the full Cargo schema or determine whether a package is buildable.
+
+The manifest must be UTF-8; a leading UTF-8 BOM and CRLF are supported. TOML parsing also limits lexical tokens and structural depth. A file that disappears after a successful metadata lookup is reported as inaccessible rather than silently counted as missing.
+
+### Gradle properties
+
+Both files use Java [`Properties.load(InputStream)`](https://docs.oracle.com/en/java/javase/25/docs/api/java.base/java/util/Properties.html#load(java.io.InputStream)) byte semantics, as used by the [Gradle wrapper](https://github.com/gradle/gradle/blob/f75148de31d34246622a30aa0475f2e57d4bb047/platforms/entry-points/wrapper-shared/src/main/java/org/gradle/wrapper/WrapperExecutor.java) and [daemon configuration loader](https://github.com/gradle/gradle/blob/f75148de31d34246622a30aa0475f2e57d4bb047/platforms/core-runtime/launcher/src/main/java/org/gradle/launcher/cli/converter/LayoutToPropertiesConverter.java). Bytes are ISO-8859-1; there is no UTF-8/UTF-16 detection, BOM stripping, or XML loading. The parser handles comments, blank lines, CR/LF/CRLF, separators (`=`, `:`, space, tab, form feed), escaped characters, `\u` followed by four hexadecimal digits, and logical line continuations. The last occurrence of a decoded key replaces earlier ones. A malformed Unicode escape in any property invalidates the file; escapes in comments are not interpreted. Forge rejects backslash-only lines (after leading whitespace) at the start of a logical line: [older JDKs](https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/Properties.java#L409-L515) can disagree about which subsequent lines are continuations. Only the relevant field is retained. Logical line length, storage, and parsing work are bounded by the file size limit.
+
+**Distribution.** Forge recognizes only the complete decoded forms `https://services.gradle.org/distributions/gradle-VERSION-bin.zip` and `https://services.gradle.org/distributions/gradle-VERSION-all.zip`. Each version component is an ASCII decimal integer from `0` to `2147483647`, without leading zeros. Before Gradle 9, Forge recognizes two or three components; beginning with Gradle 9, [Gradle documents three components](https://docs.gradle.org/current/userguide/gradle_wrapper.html). Forge reports the given number of components. Custom mirrors, local references, alternate URL spellings, aliases, and recognized prerelease or snapshot forms do not produce a version. Unsupported references are not fully URI-validated; malformed data in the recognized URL form is an error. Forge does not verify the distribution's existence, authenticity, checksum, or wrapper integrity, and it never contacts the URL. This is a wrapper distribution selection, not a requirement for an installed `gradle` command.
+
+**Daemon JVM.** Forge recognizes a bare decimal `toolchainVersion` in `1..=2147483647`, with no leading zeros. It reports an explicit JVM language version, not a minimum. The [Gradle daemon accessor](https://github.com/gradle/gradle/blob/f75148de31d34246622a30aa0475f2e57d4bb047/platforms/core-runtime/build-configuration/src/main/java/org/gradle/internal/buildconfiguration/tasks/DaemonJvmPropertiesAccessor.java) also accepts broader Java runtime version strings; Forge reports recognized dotted, legacy, and qualified forms as unsupported without extracting a major. The effective criteria can depend on the Gradle release and other configuration, such as vendor, implementation, or native-image support. Forge neither interprets these criteria nor opens toolchain download URLs.
+
+Selecting a Gradle distribution does not select the launcher JVM, and selecting a daemon language version does not select a [Java compilation toolchain](https://docs.gradle.org/current/userguide/toolchains.html) or set source/target compatibility. Forge does not infer Java version ranges from a Gradle release, read `JAVA_HOME`, check installed tools, determine build compatibility, interpret build scripts or CMake requirements, or resolve and download Java installations.
 
 ## Diagnostic boundaries
 

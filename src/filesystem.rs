@@ -61,7 +61,7 @@ pub(crate) fn filesystem_error_kind(error: io::Error) -> ErrorKind {
 }
 
 #[cfg(windows)]
-fn has_reparse_attribute(attributes: u32) -> bool {
+pub(crate) fn has_reparse_attribute(attributes: u32) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }

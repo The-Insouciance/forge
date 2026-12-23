@@ -1,7 +1,10 @@
+mod cargo_requirements;
 mod discovery;
 mod filesystem;
-mod manifest;
-mod requirements;
+mod gradle_requirements;
+mod properties;
+mod requirement_input;
+mod requirement_observations;
 
 use std::env;
 use std::ffi::OsString;
@@ -10,10 +13,13 @@ use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use cargo_requirements::{InterpretationError, RUST_VERSION_SOURCE, Requirement};
 use discovery::{Ecosystem, EcosystemObservation, Observation};
-use filesystem::{CARGO_MANIFEST, SkipReason};
-use manifest::{Manifest, ManifestError};
-use requirements::{InterpretationError, RUST_VERSION_SOURCE, Requirement};
+use filesystem::SkipReason;
+use gradle_requirements::{DAEMON_FIELD, DISTRIBUTION_FIELD, Declaration, GradleError};
+use properties::ParseError;
+use requirement_input::{ReadError, Source};
+use requirement_observations::{Failure, Observation as RequirementObservation, State};
 
 const HELP: &str = "\
 Forge — development environment diagnostics
@@ -44,7 +50,7 @@ const REQUIREMENTS_HELP: &str = "\
 Usage: forge requirements [DIRECTORY]
        forge requirements -- DIRECTORY
 
-Report the package's declared minimum Rust version from Cargo.toml in DIRECTORY.
+Report declared Rust, Gradle distribution, and Gradle daemon JVM versions in DIRECTORY.
 Defaults to the current directory. The local environment is not evaluated.
 
 Options:
@@ -131,86 +137,175 @@ fn inspect_command(root: &Path) -> ExitCode {
 }
 
 fn requirements_command(root: &Path) -> ExitCode {
-    let root = match filesystem::resolve_root(root) {
-        Ok(root) => root,
+    let observations = match requirement_observations::observe(root) {
+        Ok(observations) => observations,
         Err(error) => {
-            return requirements_error(format_args!(
+            requirements_error(format_args!(
                 "cannot inspect directory: {}",
                 error_label(error)
             ));
+            return ExitCode::FAILURE;
         }
     };
-    match manifest::read(&root) {
-        Ok(Manifest::Missing) => write_requirement_report(format_args!(
-            "{CARGO_MANIFEST} is missing; no Rust requirement was read."
-        )),
-        Ok(Manifest::Skipped(reason)) => write_requirement_report(format_args!(
-            "Skipped {CARGO_MANIFEST}: {}.",
-            skip_label(&reason)
-        )),
-        Ok(Manifest::Contents(contents)) => match requirements::interpret(&contents) {
-            Ok(requirement) => report_requirement(&requirement),
-            Err(error) => requirements_error(format_args!(
-                "{CARGO_MANIFEST}: {}",
-                interpretation_error_label(error)
-            )),
-        },
-        Err(ManifestError::TooLarge) => requirements_error(format_args!(
-            "{CARGO_MANIFEST}: {}",
-            interpretation_error_label(InterpretationError::TooLarge)
-        )),
-        Err(ManifestError::Inaccessible(error)) => requirements_error(format_args!(
-            "cannot read {CARGO_MANIFEST}: {}",
-            error_label(error)
-        )),
-    }
-}
 
-fn report_requirement(requirement: &Requirement) -> ExitCode {
-    let requirements::SourceField { file, field } = RUST_VERSION_SOURCE;
-    match requirement {
-        Requirement::Rust(minimum) => write_requirement_report(format_args!(
-            "Declared requirements:\n  Rust >= {}\n    Source: {} {}",
-            minimum.version, minimum.source.file, minimum.source.field
-        )),
-        Requirement::NotDeclared => write_requirement_report(format_args!(
-            "No explicit Rust requirement in {file} {field}."
-        )),
-        Requirement::VirtualWorkspace => write_requirement_report(format_args!(
-            "{file} is a virtual workspace manifest; no package Rust requirement was read."
-        )),
-        Requirement::Inherited => write_requirement_report(format_args!(
-            "{file} {field} uses workspace inheritance; Forge does not resolve it."
-        )),
-        Requirement::UnsupportedVersion => write_requirement_report(format_args!(
-            "{file} {field} uses unsupported version syntax."
-        )),
+    let mut failed = false;
+    for observation in &observations {
+        if let Err(error) = &observation.outcome {
+            report_requirement_error(observation.source, error);
+            failed = true;
+        }
     }
-}
-
-fn write_requirement_report(report: fmt::Arguments<'_>) -> ExitCode {
-    let mut output = io::stdout().lock();
-    if write_requirement_output(&mut output, report).is_ok() {
-        ExitCode::SUCCESS
+    if write_requirement_output(&mut io::stdout().lock(), &observations).is_err() {
+        requirements_error(format_args!("cannot write report"));
+        failed = true;
+    }
+    if failed {
+        ExitCode::FAILURE
     } else {
-        requirements_error(format_args!("cannot write report"))
+        ExitCode::SUCCESS
     }
 }
 
-fn write_requirement_output(output: &mut impl Write, report: fmt::Arguments<'_>) -> io::Result<()> {
-    writeln!(
-        output,
-        "{report}\n\nLocal environment has not been evaluated."
-    )?;
-    output.flush()
+fn write_requirement_output(
+    output: &mut impl Write,
+    observations: &[RequirementObservation],
+) -> io::Result<()> {
+    let mut has_declarations = false;
+    for observation in observations {
+        let Ok(state) = &observation.outcome else {
+            continue;
+        };
+        let file = observation.source.path();
+        let (label, version, field): (&str, &dyn fmt::Display, &str) = match state {
+            State::Cargo(Requirement::Rust(minimum)) => {
+                ("Rust >=", &minimum.version, minimum.source.field)
+            }
+            State::Distribution(Declaration::Declared(version)) => {
+                ("Gradle distribution", version, DISTRIBUTION_FIELD)
+            }
+            State::Daemon(Declaration::Declared(version)) => {
+                ("Gradle daemon JVM: Java", version, DAEMON_FIELD)
+            }
+            _ => continue,
+        };
+        if !has_declarations {
+            writeln!(output, "Declared requirements:")?;
+            has_declarations = true;
+        }
+        writeln!(output, "  {label} {version}\n    Source: {file} {field}")?;
+    }
+
+    let has_gradle_input = observations.iter().any(|observation| {
+        observation.source != Source::Cargo && !matches!(observation.outcome, Ok(State::Missing))
+    });
+    let mut has_notes = false;
+    for observation in observations {
+        if let Some(note) = requirement_note(observation, has_gradle_input) {
+            if !has_notes && has_declarations {
+                writeln!(output)?;
+            }
+            writeln!(output, "{note}")?;
+            has_notes = true;
+        }
+    }
+    if has_declarations || has_notes {
+        writeln!(output, "\nLocal environment has not been evaluated.")?;
+        output.flush()?;
+    }
+    Ok(())
 }
 
-fn requirements_error(message: fmt::Arguments<'_>) -> ExitCode {
+fn requirement_note(
+    observation: &RequirementObservation,
+    has_gradle_input: bool,
+) -> Option<String> {
+    let source = observation.source;
+    let file = source.path();
+    let field = RUST_VERSION_SOURCE.field;
+    Some(match observation.outcome.as_ref().ok()? {
+        State::Missing if source == Source::Cargo && !has_gradle_input => {
+            format!("{file} is missing; no Rust requirement was read.")
+        }
+        State::Skipped(reason) => format!("Skipped {file}: {}.", skip_label(reason)),
+        State::Cargo(Requirement::NotDeclared) => {
+            format!("No explicit Rust requirement in {file} {field}.")
+        }
+        State::Cargo(Requirement::VirtualWorkspace) => {
+            format!("{file} is a virtual workspace manifest; no package Rust requirement was read.")
+        }
+        State::Cargo(Requirement::Inherited) => {
+            format!("{file} {field} uses workspace inheritance; Forge does not resolve it.")
+        }
+        State::Cargo(Requirement::UnsupportedVersion) => {
+            format!("{file} {field} uses unsupported version syntax.")
+        }
+        State::Distribution(Declaration::NotDeclared) => {
+            format!("No {DISTRIBUTION_FIELD} declaration in {file}.")
+        }
+        State::Distribution(Declaration::Unsupported) => {
+            format!("{file} {DISTRIBUTION_FIELD} is an unsupported distribution declaration.")
+        }
+        State::Daemon(Declaration::NotDeclared) => {
+            format!("No {DAEMON_FIELD} declaration in {file}.")
+        }
+        State::Daemon(Declaration::Unsupported) => {
+            format!("{file} {DAEMON_FIELD} uses unsupported JVM version syntax.")
+        }
+        _ => return None,
+    })
+}
+
+fn report_requirement_error(source: Source, error: &Failure) {
+    let file = source.path();
+    match error {
+        Failure::Read(ReadError::Inaccessible(error)) => {
+            requirements_error(format_args!("cannot read {file}: {}", error_label(*error)));
+        }
+        Failure::Read(ReadError::NotTraversable(reason)) => {
+            requirements_error(format_args!(
+                "cannot read {file}: parent is not a traversable directory ({})",
+                skip_label(reason)
+            ));
+        }
+        Failure::FileType(reason) => {
+            requirements_error(format_args!("cannot read {file}: {}", skip_label(reason)));
+        }
+        Failure::Read(ReadError::TooLarge) => {
+            let input = if source == Source::Cargo {
+                "manifest"
+            } else {
+                "properties file"
+            };
+            requirements_error(format_args!("{file}: {input} exceeds 1 MiB"));
+        }
+        Failure::Cargo(error) => {
+            requirements_error(format_args!(
+                "{file}: {}",
+                interpretation_error_label(error)
+            ));
+        }
+        Failure::Gradle(error) => {
+            let reason = match error {
+                GradleError::Properties(ParseError::TooLarge) => "properties file exceeds 1 MiB",
+                GradleError::Properties(ParseError::MalformedEscape) => {
+                    "malformed Java properties escape"
+                }
+                GradleError::Properties(ParseError::AmbiguousContinuation) => {
+                    "ambiguous Java properties continuation"
+                }
+                GradleError::InvalidDistribution => "invalid distributionUrl declaration",
+                GradleError::InvalidDaemonVersion => "invalid toolchainVersion declaration",
+            };
+            requirements_error(format_args!("{file}: {reason}"));
+        }
+    }
+}
+
+fn requirements_error(message: fmt::Arguments<'_>) {
     let _ = writeln!(io::stderr(), "forge requirements: {message}");
-    ExitCode::FAILURE
 }
 
-fn interpretation_error_label(error: InterpretationError) -> &'static str {
+fn interpretation_error_label(error: &InterpretationError) -> &'static str {
     match error {
         InterpretationError::TooLarge => "manifest exceeds 1 MiB",
         InterpretationError::TooComplex => "TOML exceeds the parsing limits",
