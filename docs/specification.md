@@ -1,6 +1,30 @@
 # Forge specification
 
-Forge will diagnose whether a local development environment meets a project's requirements. Java/Gradle, Rust, and C/C++/CMake are the initial ecosystems on the roadmap. The current CLI implements only help and version; it does not inspect projects or environments.
+Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, and bounded project discovery. It does not evaluate requirements or inspect the installed environment.
+
+## Project discovery
+
+`forge inspect [DIRECTORY]` checks the selected directory, defaulting to the current directory. Use `forge inspect -- DIRECTORY` for paths beginning with a hyphen, and `forge inspect -h` or `forge inspect --help` for usage. Paths are OS-native. Forge resolves the selected path to a canonical absolute directory using the OS, including following symlinks and root aliases that the OS resolves.
+
+Forge requests metadata for these names directly within that directory, in this order:
+
+| Candidate ecosystem | Marker names |
+| --- | --- |
+| Java / Gradle | `build.gradle`, `build.gradle.kts`, `settings.gradle`, `settings.gradle.kts` |
+| Rust | `Cargo.toml` |
+| C/C++ / CMake | `CMakeLists.txt` |
+
+Lookup uses the filesystem's path semantics, including its case rules. Forge does not enumerate entries, search parents or siblings, descend into subdirectories, or read or parse marker contents. Only regular files count. Marker symlinks (including dangling links), Windows reparse points, directories, and other unsupported types are reported as skipped. Marker symlinks on Windows are reported as reparse points.
+
+The report groups recognized markers by ecosystem and lists skipped and unavailable observations separately. A candidate is not proof of valid project configuration or a buildable environment. No supported marker is required for a successful inspection.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | Inspection completed without unavailable observations, even if markers were absent or skipped. |
+| `1` | The root could not be inspected, at least one marker's metadata was unavailable, or output failed. |
+| `2` | Invalid command-line usage. |
+
+Reports go to stdout, including partial reports; root and usage errors go to stderr. See the [threat model](threat-model.md) for pathname resolution limitations.
 
 ## Diagnostic boundaries
 
