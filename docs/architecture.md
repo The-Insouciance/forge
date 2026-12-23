@@ -4,7 +4,7 @@ Forge is one Rust package, `insouciance-forge`, with a `forge` binary. The CLI p
 
 The requirements command uses a separate bounded reader for the fixed `Cargo.toml`. Only after validating the opened file does it return bytes to a pure interpreter. The interpreter reports a typed, declared Rust minimum with fixed file and field provenance, or an explicit absence, unsupported declaration, or data error. Neither the reader nor the interpreter prints output.
 
-The TOML reader uses only the parsing features of `toml` and the event interface from its companion `toml_parser`. Unix uses `libc` for portable open flags; Windows uses `winapi-util` for a safe handle-type check. All first-party Rust remains free of unsafe code.
+The TOML reader uses only the parsing features of `toml` and the event interface from its companion `toml_parser`. The interpreter uses Cargo's `semver` parser to distinguish valid but unsupported compatibility forms from invalid Rust version declarations. Unix uses `libc` for portable open flags; Windows uses `winapi-util` for a safe handle-type check. All first-party Rust remains free of unsafe code.
 
 As diagnostics are introduced, keep these responsibilities separate:
 

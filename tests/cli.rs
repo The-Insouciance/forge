@@ -676,6 +676,31 @@ fn requirements_report_malformed_and_unsupported_data_without_disclosure() {
 }
 
 #[test]
+fn requirements_validate_the_entire_version_before_reporting_unsupported_syntax() {
+    let fixture = Fixture::new();
+    for text in [" 1.85.. ", "1.85.0+ ", " 1.85.0+dummy_private_value "] {
+        let manifest = format!("[package]\nrust-version = \"{text}\"\n");
+        fixture.write("Cargo.toml", manifest.as_bytes());
+        assert_requirement_error(
+            fixture.requirements(),
+            "Cargo.toml: invalid [package].rust-version declaration",
+        );
+    }
+
+    for text in [" 1.85.0+dummy-private-value ", " ^1.85.*"] {
+        let manifest = format!("[package]\nrust-version = \"{text}\"\n");
+        fixture.write("Cargo.toml", manifest.as_bytes());
+        assert_requirement_report(
+            fixture.requirements(),
+            "Cargo.toml [package].rust-version uses unsupported version syntax.",
+        );
+    }
+
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    assert_requirement_report(fixture.requirements(), DECLARED_RUST);
+}
+
+#[test]
 fn requirements_enforce_byte_and_parser_limits() {
     let fixture = Fixture::new();
     let mut contents = RUST_MANIFEST.to_vec();

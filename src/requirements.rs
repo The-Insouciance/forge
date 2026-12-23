@@ -117,22 +117,8 @@ pub(crate) fn interpret(contents: &[u8]) -> Result<Requirement, InterpretationEr
                     source: RUST_VERSION_SOURCE,
                 }));
             }
-            let trimmed = text.trim_matches(' ');
-            if trimmed != text {
-                // Cargo's SemVer range fallback can accept decorated versions when
-                // padded with spaces. Recognize a numeric prefix, but do not
-                // evaluate that compatibility syntax or claim it is valid.
-                let expression = trimmed
-                    .strip_prefix('^')
-                    .unwrap_or(trimmed)
-                    .trim_start_matches(' ');
-                let prefix = expression
-                    .split(['+', '*', 'x', 'X'])
-                    .next()
-                    .unwrap_or_default();
-                if RustVersion::parse(prefix.trim_end_matches('.')).is_some() {
-                    return Ok(Requirement::UnsupportedVersion);
-                }
+            if is_cargo_compatibility_version(text) {
+                return Ok(Requirement::UnsupportedVersion);
             }
             Err(Error::InvalidRustVersion)
         }
@@ -146,6 +132,21 @@ pub(crate) fn interpret(contents: &[u8]) -> Result<Requirement, InterpretationEr
         }
         _ => Err(Error::InvalidRustVersion),
     }
+}
+
+fn is_cargo_compatibility_version(text: &str) -> bool {
+    // After Forge's bare parse fails, a full SemVer version can only have
+    // decorations Cargo's RustVersion rejects. Do not retry it as a range.
+    if semver::Version::parse(text).is_ok() || text.starts_with('^') {
+        return false;
+    }
+
+    // Cargo accepts only a single caret comparator from its VersionReq fallback.
+    // Parse exactly one, with no trailing input, and apply the prerelease rule.
+    let Ok(comparator) = semver::Comparator::parse(text) else {
+        return false;
+    };
+    comparator.op == semver::Op::Caret && comparator.pre.is_empty()
 }
 
 fn check_toml_budget(text: &str) -> Result<(), InterpretationError> {
@@ -351,11 +352,22 @@ mod tests {
             "1.18446744073709551616",
             "1.85.18446744073709551616",
             " 1.85.18446744073709551616 ",
+            " 1.85.. ",
+            "1.85.0+ ",
+            " 1.85.0+build..tag ",
+            " 1.85.0+build_tag ",
+            " 1.85.0.1+build ",
+            " 1.85.x.0 ",
+            " ^1.85.*.x ",
+            " 1.85.* ",
+            " 1.85 , 2.0 ",
+            "^1.85 ",
         ] {
             let manifest = format!("[package]\nrust-version = '{text}'");
             assert_eq!(
                 interpret(manifest.as_bytes()),
-                Err(Error::InvalidRustVersion)
+                Err(Error::InvalidRustVersion),
+                "{text:?}"
             );
         }
     }
