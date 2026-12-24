@@ -2,7 +2,9 @@ use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 
-use crate::filesystem::{CARGO_MANIFEST, SkipReason, filesystem_error_kind, skip_reason};
+use crate::filesystem::{
+    CARGO_MANIFEST, CMAKE_LISTS, SkipReason, filesystem_error_kind, skip_reason,
+};
 
 pub(crate) const MAX_INPUT_BYTES: usize = 1024 * 1024;
 pub(crate) const WRAPPER_PROPERTIES: &str = "gradle/wrapper/gradle-wrapper.properties";
@@ -13,6 +15,7 @@ pub(crate) enum Source {
     Cargo,
     Wrapper,
     Daemon,
+    CMake,
 }
 
 impl Source {
@@ -21,6 +24,7 @@ impl Source {
             Self::Cargo => CARGO_MANIFEST,
             Self::Wrapper => WRAPPER_PROPERTIES,
             Self::Daemon => DAEMON_PROPERTIES,
+            Self::CMake => CMAKE_LISTS,
         }
     }
 }

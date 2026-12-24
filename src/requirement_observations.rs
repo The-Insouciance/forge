@@ -2,6 +2,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::cargo_requirements::{self, InterpretationError, Requirement};
+use crate::cmake_requirements;
 use crate::filesystem::{SkipReason, resolve_root};
 use crate::gradle_requirements::{
     self, Declaration, GradleError, GradleVersion, JavaLanguageVersion,
@@ -19,6 +20,7 @@ pub(crate) enum State {
     Cargo(Requirement),
     Distribution(Declaration<GradleVersion>),
     Daemon(Declaration<JavaLanguageVersion>),
+    CMake(cmake_requirements::Declaration),
 }
 
 pub(crate) enum Failure {
@@ -26,16 +28,22 @@ pub(crate) enum Failure {
     FileType(SkipReason),
     Cargo(InterpretationError),
     Gradle(GradleError),
+    CMake(cmake_requirements::Error),
 }
 
-pub(crate) fn observe(path: &Path) -> Result<[Observation; 3], ErrorKind> {
+const SOURCES: [Source; 4] = [
+    Source::Cargo,
+    Source::Wrapper,
+    Source::Daemon,
+    Source::CMake,
+];
+
+pub(crate) fn observe(path: &Path) -> Result<[Observation; SOURCES.len()], ErrorKind> {
     let root = Root::open(&resolve_root(path)?)?;
-    Ok(
-        [Source::Cargo, Source::Wrapper, Source::Daemon].map(|source| Observation {
-            source,
-            outcome: read(&root, source),
-        }),
-    )
+    Ok(SOURCES.map(|source| Observation {
+        source,
+        outcome: read(&root, source),
+    }))
 }
 
 fn read(root: &Root, source: Source) -> Result<State, Failure> {
@@ -53,6 +61,9 @@ fn read(root: &Root, source: Source) -> Result<State, Failure> {
             Source::Daemon => gradle_requirements::daemon(&contents)
                 .map(State::Daemon)
                 .map_err(Failure::Gradle),
+            Source::CMake => cmake_requirements::interpret(&contents)
+                .map(State::CMake)
+                .map_err(Failure::CMake),
         },
     }
 }

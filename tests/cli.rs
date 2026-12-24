@@ -498,6 +498,11 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                 forge().arg("requirements").arg(&path).output().unwrap(),
                 &format!("{DECLARED_RUST}\n{DECLARED_GRADLE}"),
             );
+            fs::write(path.join(CMAKE_PATH), CMAKE_PROJECT).unwrap();
+            assert_requirement_report(
+                forge().arg("requirements").arg(&path).output().unwrap(),
+                &format!("{DECLARED_RUST}\n{DECLARED_GRADLE}\n{DECLARED_CMAKE}"),
+            );
         }
         Err(error) if rejects_name(&error) => {
             use std::io::Write;
@@ -595,7 +600,7 @@ fn requirements_stop_at_the_selected_manifest_without_running_project_code() {
     fixture.write("Cargo.toml", RUST_MANIFEST);
     fixture.write("selected/nested/Cargo.toml", RUST_MANIFEST);
     fixture.write("selected/build.gradle", b"not TOML");
-    fixture.write("selected/CMakeLists.txt", b"not TOML");
+    fixture.write("selected/nested/CMakeLists.txt", b"\0 not a CMake input");
     fixture.write(
         "selected/rust-toolchain.toml",
         b"[toolchain]\nchannel = '1.99.0'",
@@ -897,6 +902,25 @@ fn requirements_skip_native_windows_manifest_links_when_available() {
             fs::remove_file(&manifest).unwrap();
         }
     }
+    fs::write(selected.join(CMAKE_PATH), CMAKE_PROJECT).unwrap();
+    if alias.is_dir() {
+        assert_requirement_report(
+            forge().arg("requirements").arg(&alias).output().unwrap(),
+            &format!("Declared requirements:\n{DECLARED_CMAKE}"),
+        );
+    }
+    fs::remove_file(selected.join(CMAKE_PATH)).unwrap();
+    fixture.write("outside.cmake", CMAKE_PROJECT);
+    for name in ["outside.cmake", "missing.cmake"] {
+        let path = selected.join(CMAKE_PATH);
+        if link_available(symlink_file(fixture.0.join(name), &path)) {
+            assert_requirement_error(
+                forge().arg("requirements").arg(&selected).output().unwrap(),
+                "cannot read CMakeLists.txt: Windows reparse point",
+            );
+            fs::remove_file(path).unwrap();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -918,6 +942,28 @@ fn requirements_report_a_windows_sharing_denial_as_inaccessible() {
         output
             .stderr
             .starts_with(b"forge requirements: cannot read Cargo.toml: ")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn requirements_report_a_windows_cmake_sharing_denial_as_inaccessible() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = Fixture::new();
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
+    let _locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(fixture.0.join(CMAKE_PATH))
+        .unwrap();
+    let output = fixture.requirements();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        output.stderr == b"forge requirements: cannot read CMakeLists.txt: filesystem error\n"
+            || output.stderr
+                == b"forge requirements: cannot read CMakeLists.txt: permission denied\n"
     );
 }
 
@@ -1294,4 +1340,172 @@ fn requirements_keep_daemon_declaration_when_a_windows_wrapper_open_is_denied() 
             .starts_with(format!("forge requirements: cannot read {WRAPPER_PATH}: ").as_bytes())
     );
     assert!(output.stderr.is_ascii());
+}
+
+const CMAKE_PATH: &str = "CMakeLists.txt";
+const CMAKE_PROJECT: &[u8] = b"#[=[ cmake_minimum_required(VERSION 99.0) ]=]\n\
+cmake_minimum_required(VERSION \"3.20...4.0\")\n\
+project(Fixture LANGUAGES C CXX)\n\
+set(CMAKE_CXX_STANDARD 23)\n\
+include(private.cmake)\n\
+add_subdirectory(nested)\n";
+const DECLARED_CMAKE: &str = "  CMake >= 3.20\n    Source: CMakeLists.txt cmake_minimum_required(VERSION)\n    Declared policy compatibility version: 4.0";
+const UNSUPPORTED_CMAKE: &str = "No supported leading static cmake_minimum_required(VERSION) declaration recognized in CMakeLists.txt.";
+
+#[test]
+fn requirements_read_only_the_selected_cmake_lists() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.0.join("nested")).unwrap();
+    let files = [
+        CMAKE_PATH,
+        "private.cmake",
+        "nested/CMakeLists.txt",
+        "CMakeCache.txt",
+        "CMakePresets.json",
+        "toolchain.cmake",
+    ];
+    for file in files.into_iter().skip(1) {
+        fixture.write(file, b"\0 malformed if treated as CMake");
+    }
+    assert_requirement_report(fixture.requirements(), MISSING_MANIFEST);
+    fixture.write(CMAKE_PATH, b"");
+    assert_requirement_report(fixture.requirements(), "No declaration in CMakeLists.txt.");
+    fixture.write(
+        CMAKE_PATH,
+        b"include(private.cmake)\ncmake_minimum_required(VERSION 3.20)",
+    );
+    assert_requirement_report(fixture.requirements(), UNSUPPORTED_CMAKE);
+
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
+    let modified = files.map(|file| {
+        fs::metadata(fixture.0.join(file))
+            .unwrap()
+            .modified()
+            .unwrap()
+    });
+    assert_inspection(
+        fixture.inspect(),
+        "Detected candidate ecosystems:\n  C/C++ / CMake:\n    - CMakeLists.txt\n",
+    );
+    assert_requirement_report(
+        fixture.requirements(),
+        &format!("Declared requirements:\n{DECLARED_CMAKE}"),
+    );
+    for (index, file) in files.into_iter().enumerate() {
+        let path = fixture.0.join(file);
+        let expected = if file == CMAKE_PATH {
+            CMAKE_PROJECT
+        } else {
+            b"\0 malformed if treated as CMake"
+        };
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        assert_eq!(
+            fs::metadata(path).unwrap().modified().unwrap(),
+            modified[index]
+        );
+    }
+}
+
+#[test]
+fn requirements_keep_cmake_and_other_sources_independent() {
+    let fixture = gradle_fixture();
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    fixture.write(WRAPPER_PATH, WRAPPER);
+    fixture.write(DAEMON_PATH, DAEMON);
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
+    let other = format!("{DECLARED_RUST}\n{DECLARED_GRADLE}\n{DECLARED_DAEMON}");
+    assert_requirement_report(
+        fixture.requirements(),
+        &format!("{other}\n{DECLARED_CMAKE}"),
+    );
+
+    fixture.write(
+        CMAKE_PATH,
+        b"cmake_minimum_required(VERSION $ENV{PRIVATE_VALUE})",
+    );
+    assert_requirement_report(
+        fixture.requirements(),
+        &format!("{other}\n\n{UNSUPPORTED_CMAKE}"),
+    );
+
+    fixture.write(
+        CMAKE_PATH,
+        b"cmake_minimum_required(VERSION 3.20private-value)",
+    );
+    assert_partial_requirements(
+        fixture.requirements(),
+        &other,
+        "forge requirements: CMakeLists.txt: malformed leading CMake declaration\n",
+    );
+
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
+    fixture.write("Cargo.toml", b"[private\n");
+    assert_partial_requirements(
+        fixture.requirements(),
+        &format!("Declared requirements:\n{DECLARED_GRADLE}\n{DECLARED_DAEMON}\n{DECLARED_CMAKE}"),
+        "forge requirements: Cargo.toml: malformed TOML\n",
+    );
+}
+
+#[test]
+fn requirements_reject_oversized_cmake_input_and_directory_entries() {
+    let fixture = Fixture::new();
+    let mut oversized = CMAKE_PROJECT.to_vec();
+    oversized.resize(1024 * 1024 + 1, b' ');
+    fixture.write(CMAKE_PATH, &oversized);
+    assert_requirement_error(fixture.requirements(), "CMakeLists.txt: file exceeds 1 MiB");
+    let path = fixture.0.join(CMAKE_PATH);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(path).unwrap();
+    assert_requirement_error(
+        fixture.requirements(),
+        "cannot read CMakeLists.txt: directory",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn requirements_preserve_root_aliases_but_reject_special_and_denied_cmake_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+
+    let fixture = Fixture::new_in(Path::new("/tmp"));
+    let alias_root = Fixture::new();
+    let alias = alias_root.0.join("alias");
+    symlink(&fixture.0, &alias).unwrap();
+    let run = || {
+        let mut command = forge();
+        command.arg("requirements").arg(&alias);
+        bounded_output(command)
+    };
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
+    assert_requirement_report(run(), &format!("Declared requirements:\n{DECLARED_CMAKE}"));
+
+    let path = fixture.0.join(CMAKE_PATH);
+    fs::rename(&path, fixture.0.join("outside.cmake")).unwrap();
+    for target in ["outside.cmake", "missing.cmake"] {
+        symlink(target, &path).unwrap();
+        assert_requirement_error(run(), "cannot read CMakeLists.txt: symbolic link");
+        fs::remove_file(&path).unwrap();
+    }
+
+    let socket = UnixListener::bind(&path).unwrap();
+    assert_requirement_error(run(), "cannot read CMakeLists.txt: unsupported file type");
+    drop(socket);
+    fs::remove_file(&path).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_requirement_error(run(), "cannot read CMakeLists.txt: unsupported file type");
+    fs::remove_file(&path).unwrap();
+
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&path).is_err() {
+        assert_requirement_error(run(), "cannot read CMakeLists.txt: permission denied");
+    }
 }

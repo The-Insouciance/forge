@@ -1,4 +1,5 @@
 mod cargo_requirements;
+mod cmake_requirements;
 mod discovery;
 mod filesystem;
 mod gradle_requirements;
@@ -14,6 +15,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cargo_requirements::{InterpretationError, RUST_VERSION_SOURCE, Requirement};
+use cmake_requirements::{Declaration as CMakeDeclaration, Error as CMakeError, MINIMUM_FIELD};
 use discovery::{Ecosystem, EcosystemObservation, Observation};
 use filesystem::SkipReason;
 use gradle_requirements::{DAEMON_FIELD, DISTRIBUTION_FIELD, Declaration, GradleError};
@@ -50,7 +52,7 @@ const REQUIREMENTS_HELP: &str = "\
 Usage: forge requirements [DIRECTORY]
        forge requirements -- DIRECTORY
 
-Report declared Rust, Gradle distribution, and Gradle daemon JVM versions in DIRECTORY.
+Report declared Rust, Gradle distribution, Gradle daemon JVM, and CMake versions in DIRECTORY.
 Defaults to the current directory. The local environment is not evaluated.
 
 Options:
@@ -186,6 +188,9 @@ fn write_requirement_output(
             State::Daemon(Declaration::Declared(version)) => {
                 ("Gradle daemon JVM: Java", version, DAEMON_FIELD)
             }
+            State::CMake(CMakeDeclaration::Declared { minimum, .. }) => {
+                ("CMake >=", minimum, MINIMUM_FIELD)
+            }
             _ => continue,
         };
         if !has_declarations {
@@ -193,14 +198,24 @@ fn write_requirement_output(
             has_declarations = true;
         }
         writeln!(output, "  {label} {version}\n    Source: {file} {field}")?;
+        if let State::CMake(CMakeDeclaration::Declared {
+            policy_max: Some(version),
+            ..
+        }) = state
+        {
+            writeln!(
+                output,
+                "    Declared policy compatibility version: {version}"
+            )?;
+        }
     }
 
-    let has_gradle_input = observations.iter().any(|observation| {
+    let has_non_cargo_input = observations.iter().any(|observation| {
         observation.source != Source::Cargo && !matches!(observation.outcome, Ok(State::Missing))
     });
     let mut has_notes = false;
     for observation in observations {
-        if let Some(note) = requirement_note(observation, has_gradle_input) {
+        if let Some(note) = requirement_note(observation, has_non_cargo_input) {
             if !has_notes && has_declarations {
                 writeln!(output)?;
             }
@@ -217,13 +232,13 @@ fn write_requirement_output(
 
 fn requirement_note(
     observation: &RequirementObservation,
-    has_gradle_input: bool,
+    has_non_cargo_input: bool,
 ) -> Option<String> {
     let source = observation.source;
     let file = source.path();
     let field = RUST_VERSION_SOURCE.field;
     Some(match observation.outcome.as_ref().ok()? {
-        State::Missing if source == Source::Cargo && !has_gradle_input => {
+        State::Missing if source == Source::Cargo && !has_non_cargo_input => {
             format!("{file} is missing; no Rust requirement was read.")
         }
         State::Skipped(reason) => format!("Skipped {file}: {}.", skip_label(reason)),
@@ -251,6 +266,12 @@ fn requirement_note(
         State::Daemon(Declaration::Unsupported) => {
             format!("{file} {DAEMON_FIELD} uses unsupported JVM version syntax.")
         }
+        State::CMake(CMakeDeclaration::NotDeclared) => {
+            format!("No declaration in {file}.")
+        }
+        State::CMake(CMakeDeclaration::Unsupported) => {
+            format!("No supported leading static {MINIMUM_FIELD} declaration recognized in {file}.")
+        }
         _ => return None,
     })
 }
@@ -271,10 +292,10 @@ fn report_requirement_error(source: Source, error: &Failure) {
             requirements_error(format_args!("cannot read {file}: {}", skip_label(reason)));
         }
         Failure::Read(ReadError::TooLarge) => {
-            let input = if source == Source::Cargo {
-                "manifest"
-            } else {
-                "properties file"
+            let input = match source {
+                Source::Cargo => "manifest",
+                Source::Wrapper | Source::Daemon => "properties file",
+                Source::CMake => "file",
             };
             requirements_error(format_args!("{file}: {input} exceeds 1 MiB"));
         }
@@ -295,6 +316,14 @@ fn report_requirement_error(source: Source, error: &Failure) {
                 }
                 GradleError::InvalidDistribution => "invalid distributionUrl declaration",
                 GradleError::InvalidDaemonVersion => "invalid toolchainVersion declaration",
+            };
+            requirements_error(format_args!("{file}: {reason}"));
+        }
+        Failure::CMake(error) => {
+            let reason = match error {
+                CMakeError::TooLarge => "file exceeds 1 MiB",
+                CMakeError::InvalidText => "expected UTF-8 text without NUL bytes",
+                CMakeError::Malformed => "malformed leading CMake declaration",
             };
             requirements_error(format_args!("{file}: {reason}"));
         }

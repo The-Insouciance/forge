@@ -1,6 +1,6 @@
 # Forge specification
 
-Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, and interpretation of explicit Rust and Gradle declarations. It does not inspect the installed environment or evaluate whether requirements are met.
+Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, and interpretation of explicit Rust, Gradle, and CMake declarations. It does not inspect the installed environment or evaluate whether requirements are met.
 
 ## Project discovery
 
@@ -35,15 +35,16 @@ Reports go to stdout, including partial reports; root and usage errors go to std
 | `Cargo.toml` | `[package].rust-version` |
 | `gradle/wrapper/gradle-wrapper.properties` | `distributionUrl` |
 | `gradle/gradle-daemon-jvm.properties` | `toolchainVersion` |
+| `CMakeLists.txt` | Leading `cmake_minimum_required(VERSION)` |
 
-Forge does not enumerate directories or follow nested links or reparse points. Each file is capped at 1 MiB; the total content read cannot exceed three times 1 MiB plus one overflow-detection byte per file. A file detected as oversized is not interpreted, even if its prefix looks valid. See the [threat model](threat-model.md#requirement-inputs) for details.
+Forge does not enumerate directories or follow links or reparse points beneath the selected root. Each file is capped at 1 MiB; the total content read cannot exceed four times 1 MiB plus one overflow-detection byte per file. A file detected as oversized is not interpreted, even if its prefix looks valid. See the [threat model](threat-model.md#requirement-inputs) for details.
 
-Declarations appear on stdout in Cargo, wrapper, daemon order, followed by any notes in the same order. Errors use fixed file names and categories on stderr. A source error does not suppress another source's result. Missing optional Gradle files are silent; if a Gradle source is present or inaccessible, the legacy missing-Cargo note is omitted. Rust-only projects and directories with no supported configuration keep the previous report. When there is only a failure and nothing to report, stdout is empty.
+Declarations appear on stdout in Cargo, Gradle wrapper, Gradle daemon JVM, and CMake order, followed by any notes in the same order. Errors use fixed file names and categories on stderr. A source error does not suppress another source's result. Missing optional Gradle and CMake files are silent; if any non-Cargo source is present or inaccessible, the legacy missing-Cargo note is omitted. Rust-only projects and directories with no supported configuration keep the previous report. When there is only a failure and nothing to report, stdout is empty.
 
 | Exit status | Meaning |
 | --- | --- |
 | `0` | Interpretation completed, including absent optional data, an unsupported declaration, or a skipped Cargo file type. |
-| `1` | The root or a relevant input could not be accessed, a Gradle file or intermediate entry had an unsupported type, data was malformed, a resource limit was exceeded, or output failed. |
+| `1` | The root or a relevant input could not be accessed, a non-Cargo source or intermediate entry had an unsupported file type, relevant data was malformed, a resource limit was exceeded, or output failed. |
 | `2` | Invalid command-line usage. |
 
 No absence, supported declaration, or skipped result is evidence that a requirement is satisfied.
@@ -64,7 +65,25 @@ Both files use Java [`Properties.load(InputStream)`](https://docs.oracle.com/en/
 
 **Daemon JVM.** Forge recognizes a bare decimal `toolchainVersion` in `1..=2147483647`, with no leading zeros. It reports an explicit JVM language version, not a minimum. The [Gradle daemon accessor](https://github.com/gradle/gradle/blob/f75148de31d34246622a30aa0475f2e57d4bb047/platforms/core-runtime/build-configuration/src/main/java/org/gradle/internal/buildconfiguration/tasks/DaemonJvmPropertiesAccessor.java) also accepts broader Java runtime version strings; Forge reports recognized dotted, legacy, and qualified forms as unsupported without extracting a major. The effective criteria can depend on the Gradle release and other configuration, such as vendor, implementation, or native-image support. Forge neither interprets these criteria nor opens toolchain download URLs.
 
-Selecting a Gradle distribution does not select the launcher JVM, and selecting a daemon language version does not select a [Java compilation toolchain](https://docs.gradle.org/current/userguide/toolchains.html) or set source/target compatibility. Forge does not infer Java version ranges from a Gradle release, read `JAVA_HOME`, check installed tools, determine build compatibility, interpret build scripts or CMake requirements, or resolve and download Java installations.
+Selecting a Gradle distribution does not select the launcher JVM, and selecting a daemon language version does not select a [Java compilation toolchain](https://docs.gradle.org/current/userguide/toolchains.html) or set source/target compatibility. Forge does not infer Java version ranges from a Gradle release, read `JAVA_HOME`, check installed tools, determine build compatibility, interpret Gradle build scripts, or resolve and download Java installations.
+
+### CMake requirements
+
+Forge recognizes the documented [`cmake_minimum_required` form](https://cmake.org/cmake/help/latest/command/cmake_minimum_required.html) only as the first command in the selected root's `CMakeLists.txt`:
+
+```cmake
+cmake_minimum_required(VERSION 3.20...4.0 FATAL_ERROR)
+```
+
+The command name is case-insensitive; `VERSION` and optional `FATAL_ERROR` are case-sensitive. Arguments can be bare or ordinary double-quoted literals. A version has two to four dot-separated ASCII decimal components, each in `0..=4294967295`. Forge checks the complete token, compares range endpoints with omitted components treated as zero, and reports the supplied component count without leading zeroes. It does not emulate CMake's permissive numeric parsing or version-dependent handling of extra arguments.
+
+Forge reports `CMake >= 3.20` with source `CMakeLists.txt cmake_minimum_required(VERSION)`. If supplied, `4.0` appears separately as the **declared policy compatibility version**, not as another runtime requirement or a maximum usable CMake version. Forge does not compute effective policy settings or compare against an installed CMake. The minimum does not prove that the project is valid, buildable, or compatible with every later release.
+
+The file must be NUL-free UTF-8; one initial UTF-8 BOM is accepted. The [lexical subset](https://cmake.org/cmake/help/v4.3/manual/cmake-language.7.html#syntax) accepts spaces, tabs, LF and CRLF, blank lines, line comments, and bracket comments with matching delimiters. A command must start on a new line after a leading bracket comment. Only horizontal whitespace may separate the name from `(`. Arguments can span lines and must be separated by whitespace; an intervening bracket comment does not replace the required whitespace before the next argument. The closing `)` must be followed only by spaces or tabs and an optional line comment up to a newline or EOF. Beyond that boundary Forge checks text encoding and size, not script syntax.
+
+Empty and comment-only inputs have no declaration. A different leading command, variable or environment references, list expansion, escapes, bracket arguments, legacy embedded quotes, nested arguments, and trailing bracket comments do not produce a declaration. Forge stops at unsupported syntax rather than evaluating it or looking for a later call. Declarations inside conditions, functions, or macros are not inspected. Malformed supported syntax (including unterminated leading bracket comments or literal invocations) is an error; unsupported syntax is not validated further.
+
+Forge never runs CMake or follows `include()` or `add_subdirectory()`. It does not read modules, caches, presets, toolchain files, or nested projects. It does not interpret `CMAKE_C_STANDARD`, [`CMAKE_CXX_STANDARD`](https://cmake.org/cmake/help/latest/variable/CMAKE_CXX_STANDARD.html), [`CXX_STANDARD_REQUIRED`](https://cmake.org/cmake/help/latest/prop_tgt/CXX_STANDARD_REQUIRED.html), compile features, compiler variables, or generators. Neither these settings nor `project(... LANGUAGES C CXX)` establish a compiler version in the report. Compiler availability and capability checks are outside this feature.
 
 ## Diagnostic boundaries
 

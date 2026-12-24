@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use crate::filesystem::{
-    CARGO_MANIFEST, SkipReason, filesystem_error_kind, resolve_root, skip_reason,
+    CARGO_MANIFEST, CMAKE_LISTS, SkipReason, filesystem_error_kind, resolve_root, skip_reason,
 };
 
 const ECOSYSTEMS: [(Ecosystem, &[&str]); 3] = [
@@ -17,7 +17,7 @@ const ECOSYSTEMS: [(Ecosystem, &[&str]); 3] = [
         ],
     ),
     (Ecosystem::Rust, &[CARGO_MANIFEST]),
-    (Ecosystem::CMake, &["CMakeLists.txt"]),
+    (Ecosystem::CMake, &[CMAKE_LISTS]),
 ];
 
 pub(crate) enum Ecosystem {
