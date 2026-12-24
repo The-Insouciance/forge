@@ -20,7 +20,9 @@ use cmake_requirements::{Declaration as CMakeDeclaration, Error as CMakeError, M
 use compiler_stdin::{CompilerVersion, InputError};
 use discovery::{Ecosystem, EcosystemObservation, Observation};
 use filesystem::SkipReason;
-use gradle_requirements::{DAEMON_FIELD, DISTRIBUTION_FIELD, Declaration, GradleError};
+use gradle_requirements::{
+    DAEMON_FIELD, DISTRIBUTION_FIELD, Declaration, GradleError, JavaLanguageVersion,
+};
 use properties::ParseError;
 use requirement_input::{ReadError, Source};
 use requirement_observations::{Failure, Observation as RequirementObservation, State};
@@ -33,11 +35,12 @@ Usage: forge [OPTION]
        forge requirements [DIRECTORY]
        forge doctor --rustc-version VERSION [DIRECTORY]
        forge doctor --rustc-version-stdin [DIRECTORY]
+       forge doctor --gradle-daemon-jvm-version VERSION [DIRECTORY]
 
 Commands:
   inspect        Identify candidate project ecosystems
   requirements   Report explicitly declared project requirements
-  doctor         Compare a user-provided Rust compiler version to the declared minimum
+  doctor         Compare a supplied Rust compiler or Java language version with its declaration
 
 Options:
   -h, --help     Print help
@@ -68,14 +71,18 @@ Usage: forge doctor --rustc-version VERSION [DIRECTORY]
        forge doctor --rustc-version VERSION -- DIRECTORY
        forge doctor --rustc-version-stdin [DIRECTORY]
        forge doctor --rustc-version-stdin -- DIRECTORY
+       forge doctor --gradle-daemon-jvm-version VERSION [DIRECTORY]
+       forge doctor --gradle-daemon-jvm-version VERSION -- DIRECTORY
 
-Compare a user-provided Rust compiler version with the minimum declared in
-DIRECTORY's Cargo.toml. Defaults to the current directory. No tools are checked.
+Compare a supplied Rust compiler version with the minimum in Cargo.toml, or
+check for an exact match with toolchainVersion in gradle/gradle-daemon-jvm.properties.
+DIRECTORY defaults to the current directory. No installed tools are checked.
 
 Options:
-  --rustc-version VERSION  MAJOR.MINOR.PATCH (up to 62 ASCII bytes)
-  --rustc-version-stdin    Read one non-verbose rustc --version record from stdin
-  -h, --help               Print help
+  --rustc-version VERSION             MAJOR.MINOR.PATCH (up to 62 ASCII bytes)
+  --rustc-version-stdin               Read one non-verbose rustc --version record from stdin
+  --gradle-daemon-jvm-version VERSION  ASCII decimal 1..=2147483647, no leading zeros
+  -h, --help                          Print help
 
 Choose exactly one version source. For stdin, pipe or redirect a record (up to
 140 bytes); Forge reads through EOF unless the input exceeds the limit.
@@ -184,13 +191,27 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
                     "--rustc-version requires a stable MAJOR.MINOR.PATCH",
                 );
             };
-            Some(version)
+            Some(SuppliedVersion::RustArgument(version))
         }
         Some(flag) if flag == "--rustc-version-stdin" => None,
+        Some(flag) if flag == "--gradle-daemon-jvm-version" => {
+            let version = arguments.next();
+            let Some(version) = version
+                .as_deref()
+                .and_then(OsStr::to_str)
+                .and_then(JavaLanguageVersion::parse_argument)
+            else {
+                return usage_error(
+                    "doctor",
+                    "--gradle-daemon-jvm-version requires a bare decimal Java language version in 1..=2147483647",
+                );
+            };
+            Some(SuppliedVersion::GradleArgument(version))
+        }
         _ => {
             return usage_error(
                 "doctor",
-                "expected --rustc-version VERSION or --rustc-version-stdin",
+                "expected --rustc-version VERSION, --rustc-version-stdin, or --gradle-daemon-jvm-version VERSION",
             );
         }
     };
@@ -198,7 +219,7 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
         return usage_error("doctor", "unsupported arguments");
     };
     let supplied = match argument_version {
-        Some(version) => SuppliedVersion::Argument(version),
+        Some(version) => version,
         None => {
             let stdin = io::stdin();
             if stdin.is_terminal() {
@@ -208,7 +229,7 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
                 );
             }
             match compiler_stdin::read_stdin(&stdin) {
-                Ok(version) => SuppliedVersion::Stdin(version),
+                Ok(version) => SuppliedVersion::RustStdin(version),
                 Err(error) => {
                     let message = match error {
                         InputError::Unreadable => "cannot read Rust compiler version from stdin",
@@ -229,12 +250,17 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
 }
 
 enum SuppliedVersion {
-    Argument(RustVersion),
-    Stdin(CompilerVersion),
+    RustArgument(RustVersion),
+    RustStdin(CompilerVersion),
+    GradleArgument(JavaLanguageVersion),
 }
 
 fn doctor_command(root: &Path, supplied: &SuppliedVersion) -> ExitCode {
-    let observation = match requirement_observations::observe_cargo(root) {
+    let source = match supplied {
+        SuppliedVersion::RustArgument(_) | SuppliedVersion::RustStdin(_) => Source::Cargo,
+        SuppliedVersion::GradleArgument(_) => Source::Daemon,
+    };
+    let observation = match requirement_observations::observe_one(root, source) {
         Ok(observation) => observation,
         Err(error) => {
             let _ = write_command_error(
@@ -264,23 +290,26 @@ fn write_doctor_output(
     state: &State,
 ) -> io::Result<ExitCode> {
     let stable_version = match supplied {
-        SuppliedVersion::Argument(version) => {
+        SuppliedVersion::RustArgument(version) => {
             writeln!(output, "User-provided Rust compiler version: {version}")?;
             Some(version)
         }
-        SuppliedVersion::Stdin(CompilerVersion::Stable(version)) => {
+        SuppliedVersion::RustStdin(CompilerVersion::Stable(version)) => {
             writeln!(
                 output,
                 "Rust compiler version supplied via stdin: {version}"
             )?;
             Some(version)
         }
-        SuppliedVersion::Stdin(CompilerVersion::UnsupportedChannel(channel)) => {
+        SuppliedVersion::RustStdin(CompilerVersion::UnsupportedChannel(channel)) => {
             writeln!(
                 output,
                 "Rust compiler version supplied via stdin uses an unsupported channel: {channel}."
             )?;
             None
+        }
+        SuppliedVersion::GradleArgument(version) => {
+            return write_gradle_doctor_output(output, version, state);
         }
     };
     if let State::Cargo(Requirement::Rust(minimum)) = state {
@@ -310,6 +339,54 @@ fn write_doctor_output(
     writeln!(output, "Result: no definitive comparison is possible.")?;
     output.flush()?;
     Ok(ExitCode::from(4))
+}
+
+fn compare_daemon_version<'a>(
+    supplied: &JavaLanguageVersion,
+    state: &'a State,
+) -> Option<(&'a JavaLanguageVersion, bool)> {
+    match state {
+        State::Daemon(Declaration::Declared(declared)) => Some((declared, supplied == declared)),
+        _ => None,
+    }
+}
+
+fn write_gradle_doctor_output(
+    output: &mut impl Write,
+    supplied: &JavaLanguageVersion,
+    state: &State,
+) -> io::Result<ExitCode> {
+    let comparison = compare_daemon_version(supplied, state);
+    let file = Source::Daemon.path();
+    writeln!(output, "User-provided Java language version: {supplied}")?;
+    let status = if let Some((declared, matches)) = comparison {
+        let result = if matches { "matches" } else { "differs from" };
+        writeln!(
+            output,
+            "Declared Gradle daemon JVM language version: {declared}\n\
+             Source: {file} {DAEMON_FIELD}\n\
+             Result: the supplied version {result} the declared language version.\n\
+             This check compares only the declared field, not installed Java or other daemon criteria."
+        )?;
+        if matches {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(3)
+        }
+    } else {
+        if matches!(state, State::Missing) {
+            writeln!(
+                output,
+                "{file} is missing; no {DAEMON_FIELD} declaration was read."
+            )?;
+        } else if let Some(note) = requirement_note(Source::Daemon, state, false) {
+            writeln!(output, "{note}")?;
+        }
+        writeln!(output, "Result: no definitive comparison is possible.")?;
+        ExitCode::from(4)
+    };
+    output.flush()?;
+    Ok(status)
 }
 
 fn inspect_command(root: &Path) -> ExitCode {

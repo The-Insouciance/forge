@@ -474,6 +474,12 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
         .output()
         .unwrap();
     assert_doctor_error(output, 2, INVALID_COMPILER);
+    let output = forge()
+        .args(["doctor", "--gradle-daemon-jvm-version"])
+        .arg(&name)
+        .output()
+        .unwrap();
+    assert_doctor_error(output, 2, INVALID_JAVA_VERSION);
     let path = fixture.0.join(name);
     let rejects_name = |error: &io::Error| {
         #[cfg(target_os = "macos")]
@@ -510,7 +516,18 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                 forge().arg("requirements").arg(&path).output().unwrap(),
                 &format!("{DECLARED_RUST}\n{DECLARED_GRADLE}\n{DECLARED_CMAKE}"),
             );
+            fs::write(path.join(DAEMON_PATH), DAEMON).unwrap();
             for separator in [None, Some("--")] {
+                assert_gradle_comparison(
+                    doctor_gradle("21")
+                        .args(separator)
+                        .arg(&path)
+                        .output()
+                        .unwrap(),
+                    "21",
+                    "21",
+                    0,
+                );
                 assert_doctor_comparison(
                     doctor("1.85.0")
                         .args(separator)
@@ -544,6 +561,19 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                 assert!(output.stderr.is_ascii());
             }
             for separator in [None, Some("--")] {
+                let gradle = doctor_gradle("21")
+                    .args(separator)
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert_eq!(gradle.status.code(), Some(1));
+                assert!(gradle.stdout.is_empty());
+                assert!(
+                    gradle
+                        .stderr
+                        .starts_with(b"forge doctor: cannot inspect directory: ")
+                );
+                assert!(gradle.stderr.is_ascii());
                 let output = doctor("1.85.0")
                     .args(separator)
                     .arg(&path)
@@ -767,12 +797,14 @@ fn doctor_help_and_usage_errors_do_not_echo_inputs() {
         assert!(help.contains("forge doctor --rustc-version VERSION -- DIRECTORY"));
         assert!(help.contains("forge doctor --rustc-version-stdin [DIRECTORY]"));
         assert!(help.contains("forge doctor --rustc-version-stdin -- DIRECTORY"));
+        assert!(help.contains("forge doctor --gradle-daemon-jvm-version VERSION [DIRECTORY]"));
+        assert!(help.contains("forge doctor --gradle-daemon-jvm-version VERSION -- DIRECTORY"));
     }
     for args in [&[][..], &["private-directory"], &["--private\nargument"]] {
         assert_doctor_error(
             forge().arg("doctor").args(args).output().unwrap(),
             2,
-            "expected --rustc-version VERSION or --rustc-version-stdin; see forge doctor --help",
+            "expected --rustc-version VERSION, --rustc-version-stdin, or --gradle-daemon-jvm-version VERSION; see forge doctor --help",
         );
     }
     assert_doctor_error(
@@ -1041,6 +1073,8 @@ fn doctor_stdin_rejects_bad_input_without_echoing_it_or_opening_the_project() {
 fn doctor_validates_arguments_and_only_reads_stdin_for_the_stdin_mode() {
     let fixture = Fixture::new();
     fixture.write("Cargo.toml", RUST_MANIFEST);
+    fs::create_dir(fixture.0.join("gradle")).unwrap();
+    fixture.write(DAEMON_PATH, DAEMON);
     fixture.write("input", b"private input that must not be read");
     let mut input = fs::File::open(fixture.0.join("input")).unwrap();
     let mut run = |args: &[&str]| {
@@ -1066,6 +1100,39 @@ fn doctor_validates_arguments_and_only_reads_stdin_for_the_stdin_mode() {
             "--rustc-version",
             "1.85.0",
             "--rustc-version-stdin",
+        ],
+        &[
+            "doctor",
+            "--rustc-version-stdin",
+            "--gradle-daemon-jvm-version",
+            "21",
+        ],
+        &[
+            "doctor",
+            "--rustc-version",
+            "1.85.0",
+            "--gradle-daemon-jvm-version",
+            "21",
+        ],
+        &[
+            "doctor",
+            "--gradle-daemon-jvm-version",
+            "21",
+            "--rustc-version-stdin",
+        ],
+        &[
+            "doctor",
+            "--gradle-daemon-jvm-version",
+            "21",
+            "--rustc-version",
+            "1.85.0",
+        ],
+        &[
+            "doctor",
+            "--gradle-daemon-jvm-version",
+            "21",
+            "--gradle-daemon-jvm-version",
+            "21",
         ],
         &["doctor", "--rustc-version-stdin", "--help"],
         &["doctor", "--rustc-version-stdin", "--"],
@@ -1093,6 +1160,12 @@ fn doctor_validates_arguments_and_only_reads_stdin_for_the_stdin_mode() {
         run(&["doctor", "--rustc-version", "1.85.0"]),
         "1.85.0",
         "1.85.0",
+        0,
+    );
+    assert_gradle_comparison(
+        run(&["doctor", "--gradle-daemon-jvm-version", "21"]),
+        "21",
+        "21",
         0,
     );
 }
@@ -1558,6 +1631,292 @@ fn gradle_fixture() -> Fixture {
     fixture
 }
 
+const INVALID_JAVA_VERSION: &str = "--gradle-daemon-jvm-version requires a bare decimal Java language version in 1..=2147483647; see forge doctor --help";
+
+fn doctor_gradle(version: &str) -> Command {
+    let mut command = forge();
+    command.args(["doctor", "--gradle-daemon-jvm-version", version]);
+    command
+}
+
+fn assert_gradle_comparison(output: Output, supplied: &str, declared: &str, code: i32) {
+    assert_eq!(output.status.code(), Some(code));
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    let result = if code == 0 { "matches" } else { "differs from" };
+    assert_eq!(
+        output.stdout,
+        format!(
+            "User-provided Java language version: {supplied}\n\
+             Declared Gradle daemon JVM language version: {declared}\n\
+             Source: {DAEMON_PATH} toolchainVersion\n\
+             Result: the supplied version {result} the declared language version.\n\
+             This check compares only the declared field, not installed Java or other daemon criteria.\n"
+        )
+        .as_bytes()
+    );
+}
+
+#[test]
+fn doctor_gradle_compares_only_the_effective_daemon_language_version() {
+    let fixture = gradle_fixture();
+    fixture.write("Cargo.toml", b"private malformed TOML [");
+    fixture.write(WRAPPER_PATH, br"distributionUrl=\uZZZZ");
+    fixture.write(CMAKE_PATH, b"cmake_minimum_required(");
+    fixture.write("build.gradle", b"invalid Gradle script");
+    fixture.write(
+        DAEMON_PATH,
+        b"toolchainVersion=21\r\ntoolchain\\u0056ersion : \\u0031\\\r\n  7\r\n\
+          toolchainVendor=private-vendor\r\n",
+    );
+    for (supplied, status) in [("17", 0), ("16", 3), ("21", 3)] {
+        let output = doctor_gradle(supplied).arg(&fixture.0).output().unwrap();
+        assert_gradle_comparison(output, supplied, "17", status);
+    }
+    for version in ["1", "2147483647"] {
+        fixture.write(
+            DAEMON_PATH,
+            format!("toolchainVersion={version}").as_bytes(),
+        );
+        let output = doctor_gradle(version).arg(&fixture.0).output().unwrap();
+        assert_gradle_comparison(output, version, version, 0);
+    }
+}
+
+#[test]
+fn doctor_gradle_accepts_directory_forms_and_does_not_search_parents() {
+    let fixture = gradle_fixture();
+    let nested = fixture.0.join("-projet-é");
+    fs::create_dir(&nested).unwrap();
+    fixture.write(DAEMON_PATH, b"toolchainVersion=17");
+    let output = doctor_gradle("21").current_dir(&nested).output().unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert!(output.stderr.is_empty());
+    assert!(
+        output
+            .stdout
+            .ends_with(b"Result: no definitive comparison is possible.\n")
+    );
+
+    fs::create_dir(nested.join("gradle")).unwrap();
+    fs::write(nested.join(DAEMON_PATH), DAEMON).unwrap();
+    assert_gradle_comparison(
+        doctor_gradle("21").current_dir(&nested).output().unwrap(),
+        "21",
+        "21",
+        0,
+    );
+    assert_gradle_comparison(
+        doctor_gradle("21")
+            .args(["--", "-projet-é"])
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap(),
+        "21",
+        "21",
+        0,
+    );
+    for args in [
+        &["-projet-é"][..],
+        &["--"],
+        &["private-directory", "extra"],
+        &["--", "private-directory", "extra"],
+    ] {
+        assert_doctor_error(
+            doctor_gradle("21")
+                .args(args)
+                .current_dir(&fixture.0)
+                .output()
+                .unwrap(),
+            2,
+            "unsupported arguments; see forge doctor --help",
+        );
+    }
+}
+
+#[test]
+fn doctor_gradle_rejects_noncanonical_or_out_of_range_arguments_without_echoing_them() {
+    assert_doctor_error(
+        forge()
+            .args(["doctor", "--gradle-daemon-jvm-version"])
+            .output()
+            .unwrap(),
+        2,
+        INVALID_JAVA_VERSION,
+    );
+    for version in [
+        "",
+        "0",
+        "017",
+        "+17",
+        "-17",
+        " 17",
+        "17 ",
+        "17\t",
+        "17.0.1",
+        "1.8.0_442",
+        "17-private\nversion",
+        "17+8",
+        "１７",
+        "2147483648",
+        "10000000000",
+    ] {
+        assert_doctor_error(
+            doctor_gradle(version).output().unwrap(),
+            2,
+            INVALID_JAVA_VERSION,
+        );
+    }
+}
+
+#[test]
+fn doctor_gradle_explains_why_no_comparison_is_possible() {
+    let fixture = gradle_fixture();
+    for (contents, note) in [
+        (
+            None,
+            format!("{DAEMON_PATH} is missing; no toolchainVersion declaration was read."),
+        ),
+        (
+            Some("toolchainVendor=private"),
+            format!("No toolchainVersion declaration in {DAEMON_PATH}."),
+        ),
+        (
+            Some("toolchainVersion=17.0.1+8-private"),
+            format!("{DAEMON_PATH} toolchainVersion uses unsupported JVM version syntax."),
+        ),
+    ] {
+        if let Some(contents) = contents {
+            fixture.write(DAEMON_PATH, contents.as_bytes());
+        }
+        let output = doctor_gradle("17").arg(&fixture.0).output().unwrap();
+        assert_eq!(output.status.code(), Some(4));
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            output.stdout,
+            format!("User-provided Java language version: 17\n{note}\nResult: no definitive comparison is possible.\n").as_bytes(),
+        );
+    }
+}
+
+#[test]
+fn doctor_gradle_reports_redacted_input_and_resource_failures() {
+    let fixture = gradle_fixture();
+    let run = || doctor_gradle("17").arg(&fixture.0).output().unwrap();
+    for (contents, reason) in [
+        (
+            &b"toolchainVersion=private-version"[..],
+            "invalid toolchainVersion declaration",
+        ),
+        (
+            b"toolchainVersion=2147483648",
+            "invalid toolchainVersion declaration",
+        ),
+        (
+            b"toolchainVersion=17\nunrelated=private\\uZZZZ",
+            "malformed Java properties escape",
+        ),
+    ] {
+        fixture.write(DAEMON_PATH, contents);
+        assert_doctor_error(run(), 1, &format!("{DAEMON_PATH}: {reason}"));
+    }
+
+    let mut contents = b"toolchainVersion=17\n#".to_vec();
+    contents.resize(1024 * 1024, b'x');
+    fixture.write(DAEMON_PATH, &contents);
+    assert_gradle_comparison(run(), "17", "17", 0);
+    contents.push(b'x');
+    fixture.write(DAEMON_PATH, &contents);
+    assert_doctor_error(
+        run(),
+        1,
+        &format!("{DAEMON_PATH}: properties file exceeds 1 MiB"),
+    );
+
+    fs::remove_file(fixture.0.join(DAEMON_PATH)).unwrap();
+    fs::create_dir(fixture.0.join(DAEMON_PATH)).unwrap();
+    assert_doctor_error(run(), 1, &format!("cannot read {DAEMON_PATH}: directory"));
+    let fixture = Fixture::new();
+    fixture.write("gradle", b"not a directory");
+    let output = doctor_gradle("17").arg(&fixture.0).output().unwrap();
+    assert_doctor_error(
+        output,
+        1,
+        &format!(
+            "cannot read {DAEMON_PATH}: parent is not a traversable directory (unsupported file type)"
+        ),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_gradle_rejects_links_and_unreadable_files_beneath_the_root() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let outside = gradle_fixture();
+    outside.write(DAEMON_PATH, DAEMON);
+    let fixture = Fixture::new();
+    let run = || doctor_gradle("21").arg(&fixture.0).output().unwrap();
+    let alias = fixture.0.join("alias");
+    symlink(&outside.0, &alias).unwrap();
+    assert_gradle_comparison(
+        doctor_gradle("21").arg(alias).output().unwrap(),
+        "21",
+        "21",
+        0,
+    );
+
+    let gradle = fixture.0.join("gradle");
+    symlink(outside.0.join("gradle"), &gradle).unwrap();
+    assert_doctor_error(
+        run(),
+        1,
+        &format!(
+            "cannot read {DAEMON_PATH}: parent is not a traversable directory (symbolic link)"
+        ),
+    );
+    fs::remove_file(&gradle).unwrap();
+    fs::create_dir(&gradle).unwrap();
+    let path = fixture.0.join(DAEMON_PATH);
+    symlink(outside.0.join(DAEMON_PATH), &path).unwrap();
+    assert_doctor_error(
+        run(),
+        1,
+        &format!("cannot read {DAEMON_PATH}: symbolic link"),
+    );
+    fs::remove_file(&path).unwrap();
+    fixture.write(DAEMON_PATH, DAEMON);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&path).is_err() {
+        assert_doctor_error(
+            run(),
+            1,
+            &format!("cannot read {DAEMON_PATH}: permission denied"),
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_gradle_output_failure_overrides_normal_outcomes() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let fixture = gradle_fixture();
+    let run = |version| {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        drop(reader);
+        doctor_gradle(version)
+            .arg(&fixture.0)
+            .stdout(OwnedFd::from(writer))
+            .output()
+            .unwrap()
+    };
+    assert_doctor_error(run("21"), 1, "cannot write report");
+    fixture.write(DAEMON_PATH, DAEMON);
+    assert_doctor_error(run("17"), 1, "cannot write report");
+    assert_doctor_error(run("21"), 1, "cannot write report");
+}
+
 fn assert_partial_requirements(output: Output, report: &str, errors: &str) {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
@@ -1862,6 +2221,33 @@ fn requirements_reject_nested_windows_junctions() {
     assert!(output.stdout.is_empty());
     let reason = "parent is not a traversable directory (Windows reparse point)";
     assert_eq!(output.stderr, format!("forge requirements: cannot read {WRAPPER_PATH}: {reason}\nforge requirements: cannot read {DAEMON_PATH}: {reason}\n").as_bytes());
+    let output = doctor_gradle("21").arg(&fixture.0).output().unwrap();
+    assert_doctor_error(output, 1, &format!("cannot read {DAEMON_PATH}: {reason}"));
+
+    fs::remove_dir(fixture.0.join("gradle")).unwrap();
+    fs::create_dir(fixture.0.join("gradle")).unwrap();
+    let junction = Command::new("cmd")
+        .args([
+            "/D",
+            "/C",
+            "mklink",
+            "/J",
+            "gradle-daemon-jvm.properties",
+            r"..\outside",
+        ])
+        .current_dir(fixture.0.join("gradle"))
+        .output()
+        .unwrap();
+    assert!(
+        junction.status.success(),
+        "could not create the final-component junction fixture"
+    );
+    let output = doctor_gradle("21").arg(&fixture.0).output().unwrap();
+    assert_doctor_error(
+        output,
+        1,
+        &format!("cannot read {DAEMON_PATH}: Windows reparse point"),
+    );
 }
 
 #[cfg(windows)]

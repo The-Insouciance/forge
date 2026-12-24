@@ -41,6 +41,19 @@ impl fmt::Display for GradleVersion {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct JavaLanguageVersion(NonZeroI32);
 
+impl JavaLanguageVersion {
+    pub(crate) fn parse_argument(text: &str) -> Option<Self> {
+        if text.len() > 10 {
+            return None;
+        }
+        Self::parse_bare(text)
+    }
+
+    fn parse_bare(text: &str) -> Option<Self> {
+        decimal(text).and_then(NonZeroI32::new).map(Self)
+    }
+}
+
 impl fmt::Display for JavaLanguageVersion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
@@ -200,8 +213,8 @@ pub(crate) fn daemon(contents: &[u8]) -> Result<Declaration<JavaLanguageVersion>
     let Some(value) = property(contents, DAEMON_FIELD, GradleError::InvalidDaemonVersion)? else {
         return Ok(Declaration::NotDeclared);
     };
-    if let Some(version) = decimal(&value).and_then(NonZeroI32::new) {
-        return Ok(Declaration::Declared(JavaLanguageVersion(version)));
+    if let Some(version) = JavaLanguageVersion::parse_bare(&value) {
+        return Ok(Declaration::Declared(version));
     }
     if is_full_java_version(&value) {
         return Ok(Declaration::Unsupported);
