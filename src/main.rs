@@ -8,13 +8,13 @@ mod requirement_input;
 mod requirement_observations;
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use cargo_requirements::{InterpretationError, RUST_VERSION_SOURCE, Requirement};
+use cargo_requirements::{InterpretationError, RUST_VERSION_SOURCE, Requirement, RustVersion};
 use cmake_requirements::{Declaration as CMakeDeclaration, Error as CMakeError, MINIMUM_FIELD};
 use discovery::{Ecosystem, EcosystemObservation, Observation};
 use filesystem::SkipReason;
@@ -29,10 +29,12 @@ Forge — development environment diagnostics
 Usage: forge [OPTION]
        forge inspect [DIRECTORY]
        forge requirements [DIRECTORY]
+       forge doctor --rustc-version VERSION [DIRECTORY]
 
 Commands:
   inspect        Identify candidate project ecosystems
   requirements   Report explicitly declared project requirements
+  doctor         Compare a user-provided Rust compiler version to the declared minimum
 
 Options:
   -h, --help     Print help
@@ -58,6 +60,17 @@ Defaults to the current directory. The local environment is not evaluated.
 Options:
   -h, --help     Print help
 ";
+const DOCTOR_HELP: &str = "\
+Usage: forge doctor --rustc-version VERSION [DIRECTORY]
+       forge doctor --rustc-version VERSION -- DIRECTORY
+
+Compare a user-provided Rust compiler version with the minimum declared in
+DIRECTORY's Cargo.toml. Defaults to the current directory. No tools are checked.
+
+Options:
+  --rustc-version VERSION  Required; MAJOR.MINOR.PATCH (up to 62 ASCII bytes)
+  -h, --help               Print help
+";
 const VERSION: &str = concat!("forge ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn main() -> ExitCode {
@@ -75,6 +88,7 @@ fn main() -> ExitCode {
                 requirements_command,
             );
         }
+        Some(arg) if arg == "doctor" => return doctor_arguments(arguments),
         _ => {}
     }
 
@@ -97,31 +111,136 @@ fn directory_command(
     run: fn(&Path) -> ExitCode,
 ) -> ExitCode {
     let first = arguments.next();
-    let second = arguments.next();
-    let root = match (first.as_deref(), second.as_deref()) {
-        (None, None) => Path::new("."),
-        (Some(flag), None) if flag == "-h" || flag == "--help" => {
+    if matches!(first.as_deref(), Some(flag) if flag == "-h" || flag == "--help") {
+        if arguments.next().is_none() {
             return write_stdout(help);
         }
+        return usage_error(command, "unsupported arguments");
+    }
+    match directory_argument(first, arguments) {
+        Some(root) => run(&root),
+        None => usage_error(command, "unsupported arguments"),
+    }
+}
+
+fn directory_argument(
+    first: Option<OsString>,
+    mut remaining: impl Iterator<Item = OsString>,
+) -> Option<PathBuf> {
+    match (first, remaining.next()) {
+        (None, None) => Some(PathBuf::from(".")),
         (Some(flag), Some(path))
-            if flag == "--" && !path.is_empty() && arguments.next().is_none() =>
+            if flag == "--" && !path.is_empty() && remaining.next().is_none() =>
         {
-            Path::new(path)
+            Some(PathBuf::from(path))
         }
         (Some(path), None) if !path.is_empty() && !path.as_encoded_bytes().starts_with(b"-") => {
-            Path::new(path)
+            Some(PathBuf::from(path))
         }
-        _ => {
-            return match writeln!(
-                io::stderr(),
-                "forge {command}: unsupported arguments; see forge {command} --help"
-            ) {
-                Ok(()) => ExitCode::from(2),
-                Err(_) => ExitCode::FAILURE,
-            };
+        _ => None,
+    }
+}
+
+fn usage_error(command: &str, message: &str) -> ExitCode {
+    match write_command_error(
+        command,
+        format_args!("{message}; see forge {command} --help"),
+    ) {
+        Ok(()) => ExitCode::from(2),
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
+    match arguments.next().as_deref() {
+        Some(flag) if flag == "-h" || flag == "--help" => {
+            if arguments.next().is_some() {
+                return usage_error("doctor", "unsupported arguments");
+            }
+            let status = write_stdout(DOCTOR_HELP);
+            if status == ExitCode::FAILURE {
+                let _ = write_command_error("doctor", format_args!("cannot write help"));
+            }
+            return status;
+        }
+        Some(flag) if flag == "--rustc-version" => {}
+        _ => return usage_error("doctor", "expected --rustc-version VERSION"),
+    }
+    let version = arguments.next();
+    let Some(version) = version
+        .as_deref()
+        .and_then(OsStr::to_str)
+        .and_then(RustVersion::parse_compiler)
+    else {
+        return usage_error(
+            "doctor",
+            "--rustc-version requires a stable MAJOR.MINOR.PATCH",
+        );
+    };
+    let Some(root) = directory_argument(arguments.next(), arguments) else {
+        return usage_error("doctor", "unsupported arguments");
+    };
+    doctor_command(&root, &version)
+}
+
+fn doctor_command(root: &Path, supplied: &RustVersion) -> ExitCode {
+    let observation = match requirement_observations::observe_cargo(root) {
+        Ok(observation) => observation,
+        Err(error) => {
+            let _ = write_command_error(
+                "doctor",
+                format_args!("cannot inspect directory: {}", error_label(error)),
+            );
+            return ExitCode::FAILURE;
         }
     };
-    run(root)
+    let state = match observation.outcome {
+        Ok(state) => state,
+        Err(error) => {
+            report_requirement_error("doctor", observation.source, &error);
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = write_doctor_output(&mut io::stdout().lock(), supplied, &state);
+    result.unwrap_or_else(|_| {
+        let _ = write_command_error("doctor", format_args!("cannot write report"));
+        ExitCode::FAILURE
+    })
+}
+
+fn write_doctor_output(
+    output: &mut impl Write,
+    supplied: &RustVersion,
+    state: &State,
+) -> io::Result<ExitCode> {
+    writeln!(output, "User-provided Rust compiler version: {supplied}")?;
+    let status = if let State::Cargo(Requirement::Rust(minimum)) = state {
+        writeln!(output, "Declared Rust minimum: {}", minimum.version)?;
+        writeln!(
+            output,
+            "Source: {} {}",
+            minimum.source.file, minimum.source.field
+        )?;
+        let (result, status) = if minimum.is_met_by(supplied) {
+            ("meets", ExitCode::SUCCESS)
+        } else {
+            ("falls below", ExitCode::from(3))
+        };
+        writeln!(
+            output,
+            "Result: the supplied version {result} the declared minimum.\n\
+             This check does not establish buildability or full project compatibility."
+        )?;
+        status
+    } else {
+        if let Some(note) = requirement_note(Source::Cargo, state, false) {
+            writeln!(output, "{note}")?;
+        }
+        writeln!(output, "Result: no definitive comparison is possible.")?;
+        ExitCode::from(4)
+    };
+    output.flush()?;
+    Ok(status)
 }
 
 fn inspect_command(root: &Path) -> ExitCode {
@@ -142,10 +261,10 @@ fn requirements_command(root: &Path) -> ExitCode {
     let observations = match requirement_observations::observe(root) {
         Ok(observations) => observations,
         Err(error) => {
-            requirements_error(format_args!(
-                "cannot inspect directory: {}",
-                error_label(error)
-            ));
+            let _ = write_command_error(
+                "requirements",
+                format_args!("cannot inspect directory: {}", error_label(error)),
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -153,12 +272,12 @@ fn requirements_command(root: &Path) -> ExitCode {
     let mut failed = false;
     for observation in &observations {
         if let Err(error) = &observation.outcome {
-            report_requirement_error(observation.source, error);
+            report_requirement_error("requirements", observation.source, error);
             failed = true;
         }
     }
     if write_requirement_output(&mut io::stdout().lock(), &observations).is_err() {
-        requirements_error(format_args!("cannot write report"));
+        let _ = write_command_error("requirements", format_args!("cannot write report"));
         failed = true;
     }
     if failed {
@@ -215,7 +334,10 @@ fn write_requirement_output(
     });
     let mut has_notes = false;
     for observation in observations {
-        if let Some(note) = requirement_note(observation, has_non_cargo_input) {
+        let Ok(state) = &observation.outcome else {
+            continue;
+        };
+        if let Some(note) = requirement_note(observation.source, state, has_non_cargo_input) {
             if !has_notes && has_declarations {
                 writeln!(output)?;
             }
@@ -230,14 +352,10 @@ fn write_requirement_output(
     Ok(())
 }
 
-fn requirement_note(
-    observation: &RequirementObservation,
-    has_non_cargo_input: bool,
-) -> Option<String> {
-    let source = observation.source;
+fn requirement_note(source: Source, state: &State, has_non_cargo_input: bool) -> Option<String> {
     let file = source.path();
     let field = RUST_VERSION_SOURCE.field;
-    Some(match observation.outcome.as_ref().ok()? {
+    Some(match state {
         State::Missing if source == Source::Cargo && !has_non_cargo_input => {
             format!("{file} is missing; no Rust requirement was read.")
         }
@@ -276,20 +394,23 @@ fn requirement_note(
     })
 }
 
-fn report_requirement_error(source: Source, error: &Failure) {
+fn report_requirement_error(command: &str, source: Source, error: &Failure) {
+    let report = |message: fmt::Arguments<'_>| {
+        let _ = write_command_error(command, message);
+    };
     let file = source.path();
     match error {
         Failure::Read(ReadError::Inaccessible(error)) => {
-            requirements_error(format_args!("cannot read {file}: {}", error_label(*error)));
+            report(format_args!("cannot read {file}: {}", error_label(*error)));
         }
         Failure::Read(ReadError::NotTraversable(reason)) => {
-            requirements_error(format_args!(
+            report(format_args!(
                 "cannot read {file}: parent is not a traversable directory ({})",
                 skip_label(reason)
             ));
         }
         Failure::FileType(reason) => {
-            requirements_error(format_args!("cannot read {file}: {}", skip_label(reason)));
+            report(format_args!("cannot read {file}: {}", skip_label(reason)));
         }
         Failure::Read(ReadError::TooLarge) => {
             let input = match source {
@@ -297,10 +418,10 @@ fn report_requirement_error(source: Source, error: &Failure) {
                 Source::Wrapper | Source::Daemon => "properties file",
                 Source::CMake => "file",
             };
-            requirements_error(format_args!("{file}: {input} exceeds 1 MiB"));
+            report(format_args!("{file}: {input} exceeds 1 MiB"));
         }
         Failure::Cargo(error) => {
-            requirements_error(format_args!(
+            report(format_args!(
                 "{file}: {}",
                 interpretation_error_label(error)
             ));
@@ -317,7 +438,7 @@ fn report_requirement_error(source: Source, error: &Failure) {
                 GradleError::InvalidDistribution => "invalid distributionUrl declaration",
                 GradleError::InvalidDaemonVersion => "invalid toolchainVersion declaration",
             };
-            requirements_error(format_args!("{file}: {reason}"));
+            report(format_args!("{file}: {reason}"));
         }
         Failure::CMake(error) => {
             let reason = match error {
@@ -325,13 +446,13 @@ fn report_requirement_error(source: Source, error: &Failure) {
                 CMakeError::InvalidText => "expected UTF-8 text without NUL bytes",
                 CMakeError::Malformed => "malformed leading CMake declaration",
             };
-            requirements_error(format_args!("{file}: {reason}"));
+            report(format_args!("{file}: {reason}"));
         }
     }
 }
 
-fn requirements_error(message: fmt::Arguments<'_>) {
-    let _ = writeln!(io::stderr(), "forge requirements: {message}");
+fn write_command_error(command: &str, message: fmt::Arguments<'_>) -> io::Result<()> {
+    writeln!(io::stderr(), "forge {command}: {message}")
 }
 
 fn interpretation_error_label(error: &InterpretationError) -> &'static str {

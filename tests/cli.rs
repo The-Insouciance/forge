@@ -73,6 +73,7 @@ fn help_flags_succeed_on_stdout() {
         assert!(help.contains("-V, --version"));
         assert!(help.contains("inspect"));
         assert!(help.contains("requirements"));
+        assert!(help.contains("doctor"));
     }
 }
 
@@ -467,6 +468,12 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
     let name = OsString::from_vec(vec![0xff]);
     #[cfg(windows)]
     let name = OsString::from_wide(&[0xd800]);
+    let output = forge()
+        .args(["doctor", "--rustc-version"])
+        .arg(&name)
+        .output()
+        .unwrap();
+    assert_doctor_error(output, 2, INVALID_COMPILER);
     let path = fixture.0.join(name);
     let rejects_name = |error: &io::Error| {
         #[cfg(target_os = "macos")]
@@ -503,6 +510,18 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                 forge().arg("requirements").arg(&path).output().unwrap(),
                 &format!("{DECLARED_RUST}\n{DECLARED_GRADLE}\n{DECLARED_CMAKE}"),
             );
+            for separator in [None, Some("--")] {
+                assert_doctor_comparison(
+                    doctor("1.85.0")
+                        .args(separator)
+                        .arg(&path)
+                        .output()
+                        .unwrap(),
+                    "1.85.0",
+                    "1.85.0",
+                    0,
+                );
+            }
         }
         Err(error) if rejects_name(&error) => {
             use std::io::Write;
@@ -518,6 +537,21 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                 assert!(output.stdout.is_empty());
                 let prefix = format!("forge {command}: cannot inspect directory: ");
                 assert!(output.stderr.starts_with(prefix.as_bytes()));
+                assert!(output.stderr.is_ascii());
+            }
+            for separator in [None, Some("--")] {
+                let output = doctor("1.85.0")
+                    .args(separator)
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert_eq!(output.status.code(), Some(1));
+                assert!(output.stdout.is_empty());
+                assert!(
+                    output
+                        .stderr
+                        .starts_with(b"forge doctor: cannot inspect directory: ")
+                );
                 assert!(output.stderr.is_ascii());
             }
         }
@@ -590,6 +624,242 @@ fn requirements_help_and_invalid_usage_keep_streams_separate() {
             b"forge requirements: unsupported arguments; see forge requirements --help\n",
         );
     }
+}
+
+const INVALID_COMPILER: &str =
+    "--rustc-version requires a stable MAJOR.MINOR.PATCH; see forge doctor --help";
+
+fn doctor(version: &str) -> Command {
+    let mut command = forge();
+    command.args(["doctor", "--rustc-version", version]);
+    command
+}
+
+fn assert_doctor_error(output: Output, code: i32, message: &str) {
+    assert_eq!(output.status.code(), Some(code));
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    assert_eq!(
+        output.stderr,
+        format!("forge doctor: {message}\n").as_bytes()
+    );
+}
+
+fn assert_doctor_comparison(output: Output, supplied: &str, minimum: &str, code: i32) {
+    assert_eq!(output.status.code(), Some(code));
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    let result = if code == 0 { "meets" } else { "falls below" };
+    assert_eq!(
+        output.stdout,
+        format!(
+            "User-provided Rust compiler version: {supplied}\n\
+             Declared Rust minimum: {minimum}\n\
+             Source: Cargo.toml [package].rust-version\n\
+             Result: the supplied version {result} the declared minimum.\n\
+             This check does not establish buildability or full project compatibility.\n"
+        )
+        .as_bytes()
+    );
+}
+
+fn assert_doctor_unknown(output: Output, note: &str) {
+    assert_eq!(output.status.code(), Some(4));
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!(
+            "User-provided Rust compiler version: 1.85.0\n{note}\n\
+             Result: no definitive comparison is possible.\n"
+        )
+        .as_bytes()
+    );
+}
+
+#[test]
+fn doctor_compares_versions_numerically_and_only_reads_cargo() {
+    let fixture = gradle_fixture();
+    fixture.write(CMAKE_PATH, b"cmake_minimum_required(VERSION");
+    fixture.write(WRAPPER_PATH, b"bad=\\uZZZZ");
+    fixture.write(DAEMON_PATH, b"toolchainVersion=not-a-version");
+    fixture.write("build.gradle", b"malformed {");
+    for (declared, minimum, supplied, code) in [
+        ("1.10", "1.10.0", "1.9.0", 3),
+        ("1.10", "1.10.0", "1.10.0", 0),
+        ("1.10", "1.10.0", "1.10.1", 0),
+        ("1.10.2", "1.10.2", "1.10.1", 3),
+        ("1", "1.0.0", "1.0.0", 0),
+        (
+            "18446744073709551615.18446744073709551615.18446744073709551615",
+            "18446744073709551615.18446744073709551615.18446744073709551615",
+            "18446744073709551615.18446744073709551615.18446744073709551615",
+            0,
+        ),
+    ] {
+        fixture.write(
+            "Cargo.toml",
+            format!("[package]\nrust-version = '{declared}'").as_bytes(),
+        );
+        let output = doctor(supplied).arg(&fixture.0).output().unwrap();
+        assert_doctor_comparison(output, supplied, minimum, code);
+    }
+}
+
+#[test]
+fn doctor_defaults_to_current_directory_and_accepts_delimited_paths() {
+    let fixture = Fixture::new();
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    fs::create_dir(fixture.0.join("--rustc-version")).unwrap();
+    assert_doctor_comparison(
+        doctor("1.85.0").current_dir(&fixture.0).output().unwrap(),
+        "1.85.0",
+        "1.85.0",
+        0,
+    );
+    assert_doctor_unknown(
+        doctor("1.85.0")
+            .current_dir(&fixture.0)
+            .args(["--", "--rustc-version"])
+            .output()
+            .unwrap(),
+        MISSING_MANIFEST,
+    );
+}
+
+#[test]
+fn doctor_help_and_usage_errors_do_not_echo_inputs() {
+    for flag in ["-h", "--help"] {
+        let output = forge().args(["doctor", flag]).output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        let help = str::from_utf8(&output.stdout).unwrap();
+        assert!(help.contains("forge doctor --rustc-version VERSION [DIRECTORY]"));
+        assert!(help.contains("forge doctor --rustc-version VERSION -- DIRECTORY"));
+    }
+    for args in [&[][..], &["private-directory"], &["--private\nargument"]] {
+        assert_doctor_error(
+            forge().arg("doctor").args(args).output().unwrap(),
+            2,
+            "expected --rustc-version VERSION; see forge doctor --help",
+        );
+    }
+    assert_doctor_error(
+        forge()
+            .args(["doctor", "--rustc-version"])
+            .output()
+            .unwrap(),
+        2,
+        INVALID_COMPILER,
+    );
+    for version in [
+        "",
+        "1.85",
+        "1.85.00",
+        "1.85.0.0",
+        "1.-85.0",
+        "+1.85.0",
+        " 1.85.0",
+        "v1.85.0",
+        "1.85.0-nightly",
+        "1.85.0+private\nvalue",
+        "1.８５.0",
+        "18446744073709551616.0.0",
+        "1111111111111111111111111111111111111111111111111111111111111.0.0",
+    ] {
+        assert_doctor_error(doctor(version).output().unwrap(), 2, INVALID_COMPILER);
+    }
+    for args in [
+        &["--help", "private-directory"][..],
+        &["--rustc-version", "1.85.0", "--rustc-version", "2.0.0"],
+        &["--rustc-version", "1.85.0", "--help"],
+        &["--rustc-version", "1.85.0", "--"],
+        &["--rustc-version", "1.85.0", ""],
+        &["--rustc-version", "1.85.0", "--", ""],
+        &["--rustc-version", "1.85.0", "one", "two"],
+        &["--rustc-version", "1.85.0", "--", "one", "two"],
+    ] {
+        assert_doctor_error(
+            forge().arg("doctor").args(args).output().unwrap(),
+            2,
+            "unsupported arguments; see forge doctor --help",
+        );
+    }
+}
+
+#[test]
+fn doctor_distinguishes_why_a_comparison_is_unknown() {
+    let fixture = Fixture::new();
+    let run = || doctor("1.85.0").arg(&fixture.0).output().unwrap();
+    assert_doctor_unknown(run(), MISSING_MANIFEST);
+    for (manifest, note) in [
+        ("[package]\nedition = '2024'", NO_RUST),
+        (
+            "[workspace]\n[workspace.package]\nrust-version = '1.85'",
+            "Cargo.toml is a virtual workspace manifest; no package Rust requirement was read.",
+        ),
+        (
+            "[workspace.package]\nrust-version = '1.85'\n[package]\nrust-version.workspace = true",
+            "Cargo.toml [package].rust-version uses workspace inheritance; Forge does not resolve it.",
+        ),
+        (
+            "[package]\nrust-version = '1.85.0+private '",
+            "Cargo.toml [package].rust-version uses unsupported version syntax.",
+        ),
+    ] {
+        fixture.write("Cargo.toml", manifest.as_bytes());
+        assert_doctor_unknown(run(), note);
+    }
+    let manifest = fixture.0.join("Cargo.toml");
+    fs::remove_file(&manifest).unwrap();
+    fs::create_dir(&manifest).unwrap();
+    assert_doctor_unknown(run(), "Skipped Cargo.toml: directory.");
+}
+
+#[test]
+fn doctor_input_failures_are_redacted_and_not_reported_as_unknown() {
+    let fixture = Fixture::new();
+    let run = || doctor("1.85.0").arg(&fixture.0).output().unwrap();
+    assert_doctor_error(
+        doctor("1.85.0")
+            .arg(fixture.0.join("private-directory"))
+            .output()
+            .unwrap(),
+        1,
+        "cannot inspect directory: not found",
+    );
+    for (manifest, reason) in [
+        (&b"[package]\nname = 'private\n"[..], "malformed TOML"),
+        (&b"# \xff"[..], "manifest is not UTF-8"),
+        (
+            &b"[package]\nrust-version = '1.85.0+private'"[..],
+            "invalid [package].rust-version declaration",
+        ),
+        (&vec![b'x'; 1024 * 1024 + 1], "manifest exceeds 1 MiB"),
+    ] {
+        fixture.write("Cargo.toml", manifest);
+        assert_doctor_error(run(), 1, &format!("Cargo.toml: {reason}"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_output_failure_overrides_normal_outcomes() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let fixture = Fixture::new();
+    let run = |supplied| {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        drop(reader);
+        let stdout: OwnedFd = writer.into();
+        doctor(supplied)
+            .arg(&fixture.0)
+            .stdout(stdout)
+            .output()
+            .unwrap()
+    };
+    assert_doctor_error(run("1.85.0"), 1, "cannot write report");
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    assert_doctor_error(run("1.84.0"), 1, "cannot write report");
+    assert_doctor_error(run("1.85.0"), 1, "cannot write report");
 }
 
 #[test]
@@ -730,6 +1000,11 @@ fn requirements_enforce_byte_and_parser_limits() {
         fixture.requirements(),
         "Cargo.toml: TOML exceeds the parsing limits",
     );
+    assert_doctor_error(
+        doctor("1.85.0").arg(&fixture.0).output().unwrap(),
+        1,
+        "Cargo.toml: TOML exceeds the parsing limits",
+    );
 }
 
 #[test]
@@ -752,6 +1027,8 @@ fn requirements_accept_root_aliases_but_skip_manifest_symlinks() {
     symlink(&selected, &alias).unwrap();
     let run = || forge().arg("requirements").arg(&alias).output().unwrap();
     assert_requirement_report(run(), DECLARED_RUST);
+    let run_doctor = || doctor("1.85.0").arg(&alias).output().unwrap();
+    assert_doctor_comparison(run_doctor(), "1.85.0", "1.85.0", 0);
     fixture.write("outside.toml", RUST_MANIFEST);
 
     let manifest = selected.join("Cargo.toml");
@@ -759,6 +1036,7 @@ fn requirements_accept_root_aliases_but_skip_manifest_symlinks() {
     for name in ["outside.toml", "missing.toml"] {
         symlink(fixture.0.join(name), &manifest).unwrap();
         assert_requirement_report(run(), "Skipped Cargo.toml: symbolic link.");
+        assert_doctor_unknown(run_doctor(), "Skipped Cargo.toml: symbolic link.");
         fs::remove_file(&manifest).unwrap();
     }
 }
@@ -834,6 +1112,11 @@ fn requirements_report_manifest_permissions_without_revealing_paths() {
     }
     assert_requirement_error(
         fixture.requirements(),
+        "cannot read Cargo.toml: permission denied",
+    );
+    assert_doctor_error(
+        doctor("1.85.0").arg(&fixture.0).output().unwrap(),
+        1,
         "cannot read Cargo.toml: permission denied",
     );
 }

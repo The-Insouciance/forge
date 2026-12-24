@@ -28,7 +28,13 @@ pub(crate) struct RustMinimum {
     pub source: SourceField,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+impl RustMinimum {
+    pub(crate) fn is_met_by(&self, supplied: &RustVersion) -> bool {
+        supplied >= &self.version
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct RustVersion {
     major: u64,
     minor: u64,
@@ -36,6 +42,14 @@ pub(crate) struct RustVersion {
 }
 
 impl RustVersion {
+    pub(crate) fn parse_compiler(text: &str) -> Option<Self> {
+        // Three u64 components of at most 20 digits, plus two separators.
+        if text.len() > 62 || text.bytes().filter(|&byte| byte == b'.').count() != 2 {
+            return None;
+        }
+        Self::parse(text)
+    }
+
     fn parse(text: &str) -> Option<Self> {
         fn number(component: &str) -> Option<u64> {
             if (component.len() > 1 && component.starts_with('0'))
@@ -232,6 +246,64 @@ mod tests {
         ] {
             let manifest = format!("[package]\nrust-version = '{text}'");
             assert_eq!(interpret(manifest.as_bytes()), expected);
+        }
+    }
+
+    #[test]
+    fn compiler_versions_require_complete_bounded_numeric_components() {
+        let max = "18446744073709551615.18446744073709551615.18446744073709551615";
+        assert_eq!(max.len(), 62);
+        assert_eq!(RustVersion::parse_compiler(max).unwrap().to_string(), max);
+        assert_eq!(
+            RustVersion::parse_compiler("0.0.0").unwrap().to_string(),
+            "0.0.0"
+        );
+        for text in [
+            "",
+            "1",
+            "1.2",
+            "1..2",
+            ".1.2",
+            "1.2.",
+            "1.2.3.4",
+            "v1.2.3",
+            "+1.2.3",
+            "1.-2.3",
+            "1.2.3 ",
+            " 1.2.3",
+            "1.2.3\n",
+            "01.2.3",
+            "1.02.3",
+            "1.2.03",
+            "1.２.3",
+            "1.2.3-nightly",
+            "1.2.3+build",
+            "18446744073709551616.0.0",
+            "0.18446744073709551616.0",
+            "0.0.18446744073709551616",
+        ] {
+            assert_eq!(RustVersion::parse_compiler(text), None, "{text:?}");
+        }
+        assert_eq!(RustVersion::parse_compiler(&format!("{max}0")), None);
+    }
+
+    #[test]
+    fn compares_compilers_with_normalized_minimums_numerically() {
+        for (declared, supplied, meets) in [
+            ("1.10", "1.9.0", false),
+            ("1.10", "1.10.0", true),
+            ("1.10", "1.10.1", true),
+            ("1", "1.0.0", true),
+            ("1.10.2", "1.10.1", false),
+            ("1.99.99", "2.0.0", true),
+            ("1.18446744073709551615", "1.18446744073709551614.0", false),
+        ] {
+            let manifest = format!("[package]\nrust-version = '{declared}'");
+            let Requirement::Rust(minimum) = interpret(manifest.as_bytes()).unwrap() else {
+                panic!("expected a Rust minimum");
+            };
+            let supplied = RustVersion::parse_compiler(supplied).unwrap();
+            assert_eq!(minimum.is_met_by(&supplied), meets);
         }
     }
 

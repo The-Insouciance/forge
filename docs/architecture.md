@@ -6,6 +6,8 @@ The requirements command opens the selected directory and uses a shared bounded 
 
 The Cargo interpreter uses only the parsing features of `toml` and the event interface from its companion `toml_parser`. It uses Cargo's `semver` parser to distinguish valid but unsupported compatibility forms from invalid Rust version declarations. The Gradle interpreter uses a separate Java properties parser that validates entries but retains only the effective value for the requested field. The parser handles Latin-1 bytes and Java UTF-16 escape units without a second general-purpose parser dependency.
 
+`doctor` uses the same root handling, bounded reader and typed observation as `requirements`, selecting only the Cargo source. The CLI validates the supplied compiler version before opening a root. The supplied version and the normalized minimum share the same numeric version type; the comparison is pure and makes no filesystem or environment observations. The CLI renders the outcome, preserving the reason when no comparison is possible, and maps it to an exit status.
+
 The CMake interpreter walks only the leading lexical portion of the bounded input. It returns a typed minimum and a separate optional policy endpoint. It neither evaluates arguments nor follows commands to other files, and does not depend on a CMake installation or an external parser.
 
 Unix uses `rustix` with its libc backend for safe `openat` and `fstatat` calls, and `libc` for the macOS search-open flag. Windows uses `fs_at` for safe handle-relative `NtCreateFile` calls and `winapi-util` for disk-handle validation. All first-party Rust remains free of unsafe code.
