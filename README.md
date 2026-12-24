@@ -50,7 +50,16 @@ Result: the supplied version falls below the declared minimum.
 This check does not establish buildability or full project compatibility.
 ```
 
-`doctor` reads only the selected directory's `Cargo.toml`. It defaults to the current directory and accepts `DIRECTORY` or `-- DIRECTORY` after the required `--rustc-version VERSION`. The version must use three ASCII decimal components, with no leading zeroes or suffixes. A result of “meets” says nothing about which compiler is installed or whether the project will build. See the [Rust version diagnostic specification](docs/specification.md#rust-version-diagnostic) for the exit statuses and unknown results.
+`doctor` reads only the selected directory's `Cargo.toml`. It defaults to the current directory. After either version option, pass `DIRECTORY` or use `-- DIRECTORY` for a path beginning with a hyphen. The explicit version must use three ASCII decimal components, with no leading zeroes or suffixes.
+
+To compare ordinary `rustc --version` output, run a compiler you already trust by absolute path from a trusted directory, not from the checkout you want to inspect:
+
+```sh
+(cd /path/to/trusted-directory && /path/to/trusted/toolchain/bin/rustc --version) |
+  /path/to/forge doctor --rustc-version-stdin /path/to/project
+```
+
+You run the compiler; Forge only reads its text. You can also redirect a saved record with `< version.txt`. In either case the text is not proof of what is installed, and a result of “meets” does not prove the project will build. Forge rejects terminal input, reads at most 140 bytes plus one overflow-detection byte, and requires EOF to confirm there are no extra lines. A pipe whose writer never closes can block; there is no timeout. See the [Rust version diagnostic specification](docs/specification.md#rust-version-diagnostic) for accepted records and exit statuses.
 
 The executable is named `forge`, the same as [Foundry's CLI](https://www.getfoundry.sh/introduction/installation). `cargo run` uses the binary from this checkout rather than a `forge` on your `PATH`.
 

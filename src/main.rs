@@ -1,5 +1,6 @@
 mod cargo_requirements;
 mod cmake_requirements;
+mod compiler_stdin;
 mod discovery;
 mod filesystem;
 mod gradle_requirements;
@@ -10,12 +11,13 @@ mod requirement_observations;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cargo_requirements::{InterpretationError, RUST_VERSION_SOURCE, Requirement, RustVersion};
 use cmake_requirements::{Declaration as CMakeDeclaration, Error as CMakeError, MINIMUM_FIELD};
+use compiler_stdin::{CompilerVersion, InputError};
 use discovery::{Ecosystem, EcosystemObservation, Observation};
 use filesystem::SkipReason;
 use gradle_requirements::{DAEMON_FIELD, DISTRIBUTION_FIELD, Declaration, GradleError};
@@ -30,6 +32,7 @@ Usage: forge [OPTION]
        forge inspect [DIRECTORY]
        forge requirements [DIRECTORY]
        forge doctor --rustc-version VERSION [DIRECTORY]
+       forge doctor --rustc-version-stdin [DIRECTORY]
 
 Commands:
   inspect        Identify candidate project ecosystems
@@ -63,13 +66,19 @@ Options:
 const DOCTOR_HELP: &str = "\
 Usage: forge doctor --rustc-version VERSION [DIRECTORY]
        forge doctor --rustc-version VERSION -- DIRECTORY
+       forge doctor --rustc-version-stdin [DIRECTORY]
+       forge doctor --rustc-version-stdin -- DIRECTORY
 
 Compare a user-provided Rust compiler version with the minimum declared in
 DIRECTORY's Cargo.toml. Defaults to the current directory. No tools are checked.
 
 Options:
-  --rustc-version VERSION  Required; MAJOR.MINOR.PATCH (up to 62 ASCII bytes)
+  --rustc-version VERSION  MAJOR.MINOR.PATCH (up to 62 ASCII bytes)
+  --rustc-version-stdin    Read one non-verbose rustc --version record from stdin
   -h, --help               Print help
+
+Choose exactly one version source. For stdin, pipe or redirect a record (up to
+140 bytes); Forge reads through EOF unless the input exceeds the limit.
 ";
 const VERSION: &str = concat!("forge ", env!("CARGO_PKG_VERSION"), "\n");
 
@@ -152,7 +161,7 @@ fn usage_error(command: &str, message: &str) -> ExitCode {
 }
 
 fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
-    match arguments.next().as_deref() {
+    let argument_version = match arguments.next().as_deref() {
         Some(flag) if flag == "-h" || flag == "--help" => {
             if arguments.next().is_some() {
                 return usage_error("doctor", "unsupported arguments");
@@ -163,27 +172,68 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
             }
             return status;
         }
-        Some(flag) if flag == "--rustc-version" => {}
-        _ => return usage_error("doctor", "expected --rustc-version VERSION"),
-    }
-    let version = arguments.next();
-    let Some(version) = version
-        .as_deref()
-        .and_then(OsStr::to_str)
-        .and_then(RustVersion::parse_compiler)
-    else {
-        return usage_error(
-            "doctor",
-            "--rustc-version requires a stable MAJOR.MINOR.PATCH",
-        );
+        Some(flag) if flag == "--rustc-version" => {
+            let version = arguments.next();
+            let Some(version) = version
+                .as_deref()
+                .and_then(OsStr::to_str)
+                .and_then(RustVersion::parse_compiler)
+            else {
+                return usage_error(
+                    "doctor",
+                    "--rustc-version requires a stable MAJOR.MINOR.PATCH",
+                );
+            };
+            Some(version)
+        }
+        Some(flag) if flag == "--rustc-version-stdin" => None,
+        _ => {
+            return usage_error(
+                "doctor",
+                "expected --rustc-version VERSION or --rustc-version-stdin",
+            );
+        }
     };
     let Some(root) = directory_argument(arguments.next(), arguments) else {
         return usage_error("doctor", "unsupported arguments");
     };
-    doctor_command(&root, &version)
+    let supplied = match argument_version {
+        Some(version) => SuppliedVersion::Argument(version),
+        None => {
+            let stdin = io::stdin();
+            if stdin.is_terminal() {
+                return usage_error(
+                    "doctor",
+                    "--rustc-version-stdin requires a pipe or redirected input, not a terminal",
+                );
+            }
+            match compiler_stdin::read_stdin(&stdin) {
+                Ok(version) => SuppliedVersion::Stdin(version),
+                Err(error) => {
+                    let message = match error {
+                        InputError::Unreadable => "cannot read Rust compiler version from stdin",
+                        InputError::Oversized => {
+                            "Rust compiler version record from stdin exceeds 140 bytes"
+                        }
+                        InputError::Malformed => {
+                            "malformed Rust compiler version record from stdin"
+                        }
+                    };
+                    let _ = write_command_error("doctor", format_args!("{message}"));
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+    doctor_command(&root, &supplied)
 }
 
-fn doctor_command(root: &Path, supplied: &RustVersion) -> ExitCode {
+enum SuppliedVersion {
+    Argument(RustVersion),
+    Stdin(CompilerVersion),
+}
+
+fn doctor_command(root: &Path, supplied: &SuppliedVersion) -> ExitCode {
     let observation = match requirement_observations::observe_cargo(root) {
         Ok(observation) => observation,
         Err(error) => {
@@ -210,37 +260,56 @@ fn doctor_command(root: &Path, supplied: &RustVersion) -> ExitCode {
 
 fn write_doctor_output(
     output: &mut impl Write,
-    supplied: &RustVersion,
+    supplied: &SuppliedVersion,
     state: &State,
 ) -> io::Result<ExitCode> {
-    writeln!(output, "User-provided Rust compiler version: {supplied}")?;
-    let status = if let State::Cargo(Requirement::Rust(minimum)) = state {
+    let stable_version = match supplied {
+        SuppliedVersion::Argument(version) => {
+            writeln!(output, "User-provided Rust compiler version: {version}")?;
+            Some(version)
+        }
+        SuppliedVersion::Stdin(CompilerVersion::Stable(version)) => {
+            writeln!(
+                output,
+                "Rust compiler version supplied via stdin: {version}"
+            )?;
+            Some(version)
+        }
+        SuppliedVersion::Stdin(CompilerVersion::UnsupportedChannel(channel)) => {
+            writeln!(
+                output,
+                "Rust compiler version supplied via stdin uses an unsupported channel: {channel}."
+            )?;
+            None
+        }
+    };
+    if let State::Cargo(Requirement::Rust(minimum)) = state {
         writeln!(output, "Declared Rust minimum: {}", minimum.version)?;
         writeln!(
             output,
             "Source: {} {}",
             minimum.source.file, minimum.source.field
         )?;
-        let (result, status) = if minimum.is_met_by(supplied) {
-            ("meets", ExitCode::SUCCESS)
-        } else {
-            ("falls below", ExitCode::from(3))
-        };
-        writeln!(
-            output,
-            "Result: the supplied version {result} the declared minimum.\n\
-             This check does not establish buildability or full project compatibility."
-        )?;
-        status
-    } else {
-        if let Some(note) = requirement_note(Source::Cargo, state, false) {
-            writeln!(output, "{note}")?;
+        if let Some(version) = stable_version {
+            let (result, status) = if minimum.is_met_by(version) {
+                ("meets", ExitCode::SUCCESS)
+            } else {
+                ("falls below", ExitCode::from(3))
+            };
+            writeln!(
+                output,
+                "Result: the supplied version {result} the declared minimum.\n\
+                 This check does not establish buildability or full project compatibility."
+            )?;
+            output.flush()?;
+            return Ok(status);
         }
-        writeln!(output, "Result: no definitive comparison is possible.")?;
-        ExitCode::from(4)
-    };
+    } else if let Some(note) = requirement_note(Source::Cargo, state, false) {
+        writeln!(output, "{note}")?;
+    }
+    writeln!(output, "Result: no definitive comparison is possible.")?;
     output.flush()?;
-    Ok(status)
+    Ok(ExitCode::from(4))
 }
 
 fn inspect_command(root: &Path) -> ExitCode {

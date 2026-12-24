@@ -1,7 +1,7 @@
 use std::fs;
-use std::io;
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const NO_ECOSYSTEM: &str = "No supported ecosystem detected.\n";
@@ -521,6 +521,10 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                     "1.85.0",
                     0,
                 );
+                let output =
+                    with_record(doctor_stdin().args(separator).arg(&path), b"rustc 1.85.0\n");
+                assert!(output.status.success());
+                assert!(output.stderr.is_empty());
             }
         }
         Err(error) if rejects_name(&error) => {
@@ -545,6 +549,16 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                     .arg(&path)
                     .output()
                     .unwrap();
+                assert_eq!(output.status.code(), Some(1));
+                assert!(output.stdout.is_empty());
+                assert!(
+                    output
+                        .stderr
+                        .starts_with(b"forge doctor: cannot inspect directory: ")
+                );
+                assert!(output.stderr.is_ascii());
+                let output =
+                    with_record(doctor_stdin().args(separator).arg(&path), b"rustc 1.85.0\n");
                 assert_eq!(output.status.code(), Some(1));
                 assert!(output.stdout.is_empty());
                 assert!(
@@ -633,6 +647,24 @@ fn doctor(version: &str) -> Command {
     let mut command = forge();
     command.args(["doctor", "--rustc-version", version]);
     command
+}
+
+fn doctor_stdin() -> Command {
+    let mut command = forge();
+    command.args(["doctor", "--rustc-version-stdin"]);
+    command
+}
+
+fn with_record(command: &mut Command, record: &[u8]) -> Output {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Taking and dropping the writer here delivers EOF before waiting for the report.
+    child.stdin.take().unwrap().write_all(record).unwrap();
+    child.wait_with_output().unwrap()
 }
 
 fn assert_doctor_error(output: Output, code: i32, message: &str) {
@@ -733,12 +765,14 @@ fn doctor_help_and_usage_errors_do_not_echo_inputs() {
         let help = str::from_utf8(&output.stdout).unwrap();
         assert!(help.contains("forge doctor --rustc-version VERSION [DIRECTORY]"));
         assert!(help.contains("forge doctor --rustc-version VERSION -- DIRECTORY"));
+        assert!(help.contains("forge doctor --rustc-version-stdin [DIRECTORY]"));
+        assert!(help.contains("forge doctor --rustc-version-stdin -- DIRECTORY"));
     }
     for args in [&[][..], &["private-directory"], &["--private\nargument"]] {
         assert_doctor_error(
             forge().arg("doctor").args(args).output().unwrap(),
             2,
-            "expected --rustc-version VERSION; see forge doctor --help",
+            "expected --rustc-version VERSION or --rustc-version-stdin; see forge doctor --help",
         );
     }
     assert_doctor_error(
@@ -860,6 +894,230 @@ fn doctor_output_failure_overrides_normal_outcomes() {
     fixture.write("Cargo.toml", RUST_MANIFEST);
     assert_doctor_error(run("1.84.0"), 1, "cannot write report");
     assert_doctor_error(run("1.85.0"), 1, "cannot write report");
+}
+
+#[test]
+fn doctor_stdin_compares_stable_versions_with_each_directory_form() {
+    use std::ffi::OsStr;
+
+    let fixture = gradle_fixture();
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    fixture.write(WRAPPER_PATH, b"bad=\\uZZZZ");
+    fixture.write(CMAKE_PATH, b"cmake_minimum_required(VERSION");
+    fs::create_dir(fixture.0.join("--rustc-version")).unwrap();
+    fixture.write("--rustc-version/Cargo.toml", RUST_MANIFEST);
+    for (args, record, supplied, result, code) in [
+        (
+            &[][..],
+            "rustc 1.85.0 (012345678 2026-01-02)\n",
+            "1.85.0",
+            "meets",
+            0,
+        ),
+        (
+            &[fixture.0.as_os_str()][..],
+            "rustc 1.84.99\r\n",
+            "1.84.99",
+            "falls below",
+            3,
+        ),
+        (
+            &[OsStr::new("--"), OsStr::new("--rustc-version")][..],
+            "rustc 2.0.0",
+            "2.0.0",
+            "meets",
+            0,
+        ),
+    ] {
+        let output = with_record(
+            doctor_stdin().current_dir(&fixture.0).args(args),
+            record.as_bytes(),
+        );
+        assert_eq!(output.status.code(), Some(code));
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            output.stdout,
+            format!(
+                "Rust compiler version supplied via stdin: {supplied}\n\
+                 Declared Rust minimum: 1.85.0\n\
+                 Source: Cargo.toml [package].rust-version\n\
+                 Result: the supplied version {result} the declared minimum.\n\
+                 This check does not establish buildability or full project compatibility.\n"
+            )
+            .as_bytes()
+        );
+    }
+}
+
+#[test]
+fn doctor_stdin_preserves_unknown_and_failed_project_observations() {
+    let fixture = Fixture::new();
+    let stable = b"rustc 1.85.0\n";
+    let nightly = b"rustc 1.99.0-nightly (abcdef123 2026-01-02)\n";
+    let run = |record| with_record(doctor_stdin().arg(&fixture.0), record);
+    for (manifest, note) in [
+        (None, MISSING_MANIFEST),
+        (Some("[package]\nedition = '2024'"), NO_RUST),
+        (
+            Some("[package]\nrust-version.workspace = true"),
+            "Cargo.toml [package].rust-version uses workspace inheritance; Forge does not resolve it.",
+        ),
+        (
+            Some("[package]\nrust-version = '1.85.0+private '"),
+            "Cargo.toml [package].rust-version uses unsupported version syntax.",
+        ),
+    ] {
+        if let Some(manifest) = manifest {
+            fixture.write("Cargo.toml", manifest.as_bytes());
+        }
+        let output = run(stable);
+        assert_eq!(output.status.code(), Some(4));
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, format!("Rust compiler version supplied via stdin: 1.85.0\n{note}\nResult: no definitive comparison is possible.\n").as_bytes());
+    }
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    let output = run(nightly);
+    assert_eq!(output.status.code(), Some(4));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        b"Rust compiler version supplied via stdin uses an unsupported channel: nightly.\n\
+        Declared Rust minimum: 1.85.0\nSource: Cargo.toml [package].rust-version\n\
+        Result: no definitive comparison is possible.\n"
+    );
+    fixture.write("Cargo.toml", b"[package]\nname = 'private\n");
+    for record in [stable.as_slice(), nightly.as_slice()] {
+        assert_doctor_error(run(record), 1, "Cargo.toml: malformed TOML");
+    }
+}
+
+#[test]
+fn doctor_stdin_rejects_bad_input_without_echoing_it_or_opening_the_project() {
+    let fixture = Fixture::new();
+    let run = |record| {
+        with_record(
+            doctor_stdin().arg(fixture.0.join("private-directory")),
+            record,
+        )
+    };
+    for record in [
+        &b""[..],
+        &b"rustc 1.85.0\xff"[..],
+        &b"rustc 1.85.0\0private"[..],
+        &b"rustc 1.85.0\nprivate\n"[..],
+        &b"rustc 1.85.0 (private vendor)"[..],
+        &b"rustc 1.85.0-nightly private"[..],
+        &[b'x'; 140][..],
+    ] {
+        assert_doctor_error(
+            run(record),
+            1,
+            "malformed Rust compiler version record from stdin",
+        );
+    }
+    assert_doctor_error(
+        run(&[b'x'; 141]),
+        1,
+        "Rust compiler version record from stdin exceeds 140 bytes",
+    );
+    let stdin = fs::File::create(fixture.0.join("write-only-input")).unwrap();
+    assert_doctor_error(
+        doctor_stdin()
+            .arg(&fixture.0)
+            .stdin(stdin)
+            .output()
+            .unwrap(),
+        1,
+        "cannot read Rust compiler version from stdin",
+    );
+    assert_doctor_error(
+        run(b"rustc 1.85.0\n"),
+        1,
+        "cannot inspect directory: not found",
+    );
+}
+
+#[test]
+fn doctor_validates_arguments_and_only_reads_stdin_for_the_stdin_mode() {
+    let fixture = Fixture::new();
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    fixture.write("input", b"private input that must not be read");
+    let mut input = fs::File::open(fixture.0.join("input")).unwrap();
+    let mut run = |args: &[&str]| {
+        let output = forge()
+            .args(args)
+            .current_dir(&fixture.0)
+            .stdin(input.try_clone().unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(input.stream_position().unwrap(), 0, "{args:?}");
+        output
+    };
+    for args in [
+        &["doctor", "--rustc-version-stdin", "--rustc-version-stdin"][..],
+        &[
+            "doctor",
+            "--rustc-version-stdin",
+            "--rustc-version",
+            "1.85.0",
+        ],
+        &[
+            "doctor",
+            "--rustc-version",
+            "1.85.0",
+            "--rustc-version-stdin",
+        ],
+        &["doctor", "--rustc-version-stdin", "--help"],
+        &["doctor", "--rustc-version-stdin", "--"],
+        &["doctor", "--rustc-version-stdin", ""],
+        &["doctor", "--rustc-version-stdin", "--", ""],
+        &["doctor", "--rustc-version-stdin", "--", "private", "extra"],
+        &["doctor", "--rustc-version-stdin", "private", "extra"],
+    ] {
+        assert_doctor_error(
+            run(args),
+            2,
+            "unsupported arguments; see forge doctor --help",
+        );
+    }
+    for args in [
+        &["doctor", "--help"][..],
+        &["inspect"],
+        &["requirements"],
+        &["--help"],
+        &["--version"],
+    ] {
+        assert!(run(args).status.success(), "{args:?}");
+    }
+    assert_doctor_comparison(
+        run(&["doctor", "--rustc-version", "1.85.0"]),
+        "1.85.0",
+        "1.85.0",
+        0,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_stdin_output_failure_overrides_normal_outcomes() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let fixture = Fixture::new();
+    fixture.write("Cargo.toml", RUST_MANIFEST);
+    for record in ["rustc 1.85.0\n", "rustc 1.84.0\n", "rustc 1.85.0-beta.1\n"] {
+        fixture.write("version", record.as_bytes());
+        let (reader, writer) = UnixStream::pair().unwrap();
+        drop(reader);
+        let stdout: OwnedFd = writer.into();
+        let output = doctor_stdin()
+            .arg(&fixture.0)
+            .stdin(fs::File::open(fixture.0.join("version")).unwrap())
+            .stdout(stdout)
+            .output()
+            .unwrap();
+        assert_doctor_error(output, 1, "cannot write report");
+    }
 }
 
 #[test]
@@ -1116,6 +1374,11 @@ fn requirements_report_manifest_permissions_without_revealing_paths() {
     );
     assert_doctor_error(
         doctor("1.85.0").arg(&fixture.0).output().unwrap(),
+        1,
+        "cannot read Cargo.toml: permission denied",
+    );
+    assert_doctor_error(
+        with_record(doctor_stdin().arg(&fixture.0), b"rustc 1.85.0-dev\n"),
         1,
         "cannot read Cargo.toml: permission denied",
     );
