@@ -43,9 +43,9 @@ pub(crate) fn observe(path: &Path) -> Result<[Observation; SOURCES.len()], Error
     Ok(SOURCES.map(|source| observe_source(&root, source)))
 }
 
-pub(crate) fn observe_cargo(path: &Path) -> Result<Observation, ErrorKind> {
+pub(crate) fn observe_one(path: &Path, source: Source) -> Result<Observation, ErrorKind> {
     let root = Root::open(&resolve_root(path)?)?;
-    Ok(observe_source(&root, Source::Cargo))
+    Ok(observe_source(&root, source))
 }
 
 fn observe_source(root: &Root, source: Source) -> Observation {

@@ -1,6 +1,6 @@
 # Forge specification
 
-Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, interpretation of explicit Rust, Gradle, and CMake declarations, and comparison of a user-provided Rust compiler version against a declared minimum. It does not inspect the installed environment.
+Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, interpretation of explicit Rust, Gradle, and CMake declarations, and comparison of supplied versions with a declared Rust minimum or Gradle daemon JVM language version. It does not inspect the installed environment.
 
 ## Project discovery
 
@@ -114,6 +114,24 @@ If the manifest is missing, has no declared minimum, is a virtual workspace, inh
 | `2` | Invalid command-line usage or terminal stdin in stdin mode. |
 | `3` | The supplied stable version is below the declared Rust minimum. |
 | `4` | No definitive comparison is possible without an input failure, including for a recognized but unsupported compiler channel. |
+
+## Gradle daemon JVM version diagnostic
+
+`forge doctor --gradle-daemon-jvm-version VERSION [DIRECTORY]` compares a Java language version you supply with `toolchainVersion` in `gradle/gradle-daemon-jvm.properties`. The directory defaults to the current directory and accepts OS-native paths. Use `forge doctor --gradle-daemon-jvm-version VERSION -- DIRECTORY` for a path beginning with a hyphen.
+
+`VERSION` must be 1 to 10 ASCII decimal digits representing an integer in `1..=2147483647`, with no leading zeros. Zero, signs, whitespace, dotted or legacy runtime versions, suffixes, overflow, and non-Unicode values are usage errors. Select exactly one version option; duplicate or mixed options and extra arguments are rejected before opening the project or reading any stdin. This mode never reads stdin.
+
+Forge reads only the selected root's daemon JVM properties file, using the same 1 MiB bound, handle-relative reader, and [Java properties interpretation](#gradle-properties) as `requirements`. It does not look for other configuration files or search parent directories. The report identifies the supplied and declared language versions and the source file and field. It compares the numbers for exact equality: both 16 and 21 differ from a declaration of 17. A match does not show that Java is installed or active, that it can launch Gradle or compile the project, or that it satisfies other daemon criteria.
+
+A missing file or field, or a recognized but unsupported declaration, yields an explanation without a definitive comparison. Malformed, oversized or inaccessible input, an unsupported final file type, and a non-traversable intermediate entry are failures, not unknown results. Reports go to stdout and errors to stderr without rejected input, raw property values or user paths. Output failure overrides a normal outcome.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | The supplied language version equals the declared one. |
+| `1` | Project input or output failure. |
+| `2` | Invalid command-line usage. |
+| `3` | The supplied language version differs from the declared one, whether lower or higher. |
+| `4` | No definitive comparison is possible without an input failure. |
 
 ## Diagnostic boundaries
 

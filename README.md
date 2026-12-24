@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a cross-platform command-line tool for development environment diagnostics. `forge inspect` identifies candidate ecosystems using only marker metadata. `forge requirements` reports explicit Rust, Gradle distribution, Gradle daemon JVM, and CMake declarations from fixed configuration files. `forge doctor` compares a Rust compiler version you supply against the project's declared Rust minimum. None of these commands checks installed tools.
+Forge is a cross-platform command-line tool for development environment diagnostics. `forge inspect` identifies candidate ecosystems using only marker metadata. `forge requirements` reports explicit Rust, Gradle distribution, Gradle daemon JVM, and CMake declarations from fixed configuration files. `forge doctor` compares a Rust compiler version you supply with the project's declared Rust minimum, or a Java language version with its declared Gradle daemon JVM language version. None of these commands checks installed tools.
 
 `forge inspect` checks the current directory. Use `forge inspect DIRECTORY` to check a different directory, `forge inspect -- DIRECTORY` for a path beginning with a hyphen, or `forge inspect --help` for help.
 
@@ -50,7 +50,7 @@ Result: the supplied version falls below the declared minimum.
 This check does not establish buildability or full project compatibility.
 ```
 
-`doctor` reads only the selected directory's `Cargo.toml`. It defaults to the current directory. After either version option, pass `DIRECTORY` or use `-- DIRECTORY` for a path beginning with a hyphen. The explicit version must use three ASCII decimal components, with no leading zeroes or suffixes.
+Both Rust modes read only the selected directory's `Cargo.toml`. All doctor modes default to the current directory. After the version option and its value (if any), pass `DIRECTORY` or use `-- DIRECTORY` for a path beginning with a hyphen. An explicit Rust version must use three ASCII decimal components, with no leading zeroes or suffixes.
 
 To compare ordinary `rustc --version` output, run a compiler you already trust by absolute path from a trusted directory, not from the checkout you want to inspect:
 
@@ -60,6 +60,22 @@ To compare ordinary `rustc --version` output, run a compiler you already trust b
 ```
 
 You run the compiler; Forge only reads its text. You can also redirect a saved record with `< version.txt`. In either case the text is not proof of what is installed, and a result of “meets” does not prove the project will build. Forge rejects terminal input, reads at most 140 bytes plus one overflow-detection byte, and requires EOF to confirm there are no extra lines. A pipe whose writer never closes can block; there is no timeout. See the [Rust version diagnostic specification](docs/specification.md#rust-version-diagnostic) for accepted records and exit statuses.
+
+If a project declares `toolchainVersion=17` in `gradle/gradle-daemon-jvm.properties`, try:
+
+```sh
+cargo run --locked -- doctor --gradle-daemon-jvm-version 21 /path/to/project
+```
+
+```text
+User-provided Java language version: 21
+Declared Gradle daemon JVM language version: 17
+Source: gradle/gradle-daemon-jvm.properties toolchainVersion
+Result: the supplied version differs from the declared language version.
+This check compares only the declared field, not installed Java or other daemon criteria.
+```
+
+This exits with status 3 because 17 is an exact version declaration, not a minimum. The [Gradle daemon JVM diagnostic](docs/specification.md#gradle-daemon-jvm-version-diagnostic) reads only that properties file and never reads stdin.
 
 The executable is named `forge`, the same as [Foundry's CLI](https://www.getfoundry.sh/introduction/installation). `cargo run` uses the binary from this checkout rather than a `forge` on your `PATH`.
 
