@@ -28,6 +28,20 @@ pub(crate) struct GradleVersion {
     patch: Option<i32>,
 }
 
+impl GradleVersion {
+    pub(crate) fn parse_argument(bytes: &[u8]) -> Option<Self> {
+        // Three nonnegative i32 components of up to 10 digits, plus two dots.
+        if bytes.len() > 32 {
+            return None;
+        }
+        let version = std::str::from_utf8(bytes).ok()?;
+        match distribution_version(version)? {
+            Declaration::Declared(version) => Some(version),
+            Declaration::NotDeclared | Declaration::Unsupported => None,
+        }
+    }
+}
+
 impl fmt::Display for GradleVersion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}.{}", self.major, self.minor)?;
@@ -245,6 +259,67 @@ fn is_full_java_version(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distribution_arguments_use_the_same_stable_version_as_both_archive_variants() {
+        for text in [
+            "0.0",
+            "8.14",
+            "8.14.0",
+            "8.2147483647.2147483647",
+            "9.0.0",
+            "2147483647.2147483647.2147483647",
+        ] {
+            let version = GradleVersion::parse_argument(text.as_bytes()).unwrap();
+            assert_eq!(version.to_string(), text);
+            let declared = Declaration::Declared(version);
+            for archive in ["bin", "all"] {
+                let properties =
+                    format!("distributionUrl={DISTRIBUTION_PREFIX}{text}-{archive}.zip");
+                assert_eq!(distribution(properties.as_bytes()).as_ref(), Ok(&declared));
+            }
+        }
+        assert_ne!(
+            GradleVersion::parse_argument(b"8.14"),
+            GradleVersion::parse_argument(b"8.14.0")
+        );
+    }
+
+    #[test]
+    fn distribution_arguments_reject_invalid_and_unsupported_versions() {
+        for text in [
+            "",
+            "8",
+            "8..14",
+            "8.14.",
+            "8.14.0.1",
+            "9.0",
+            "09.0.0",
+            "8.014",
+            "8.14.00",
+            "2147483648.0.0",
+            "8.2147483648",
+            "8.14.2147483648",
+            "2147483647.2147483647.21474836470",
+            "8.１４",
+            "+8.14",
+            "8.-14",
+            " 8.14",
+            "8.14 ",
+            "8.14\n",
+            "9.0.0-rc-1",
+            "9.0.0+build",
+            "latest",
+            "https://services.gradle.org/distributions/gradle-8.14-bin.zip",
+        ] {
+            assert_eq!(
+                GradleVersion::parse_argument(text.as_bytes()),
+                None,
+                "{text:?}"
+            );
+        }
+        assert_eq!(GradleVersion::parse_argument(b"8.\xff"), None);
+    }
 
     #[test]
     fn recognizes_complete_stable_distribution_urls() {

@@ -1,6 +1,6 @@
 # Forge specification
 
-Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, interpretation of explicit Rust, Gradle, and CMake declarations, and comparison of supplied versions with a declared Rust or CMake minimum or an exact Gradle daemon JVM language version. It does not inspect the installed environment.
+Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, interpretation of explicit Rust, Gradle, and CMake declarations, and version comparisons. Forge checks declared Rust and CMake minimums, Gradle Wrapper distribution pins, and Gradle daemon JVM language versions against versions you supply. It does not inspect the installed environment.
 
 ## Project discovery
 
@@ -114,6 +114,24 @@ If the manifest is missing, has no declared minimum, is a virtual workspace, inh
 | `2` | Invalid command-line usage or terminal stdin in stdin mode. |
 | `3` | The supplied stable version is below the declared Rust minimum. |
 | `4` | No definitive comparison is possible without an input failure, including for a recognized but unsupported compiler channel. |
+
+## Gradle distribution version diagnostic
+
+`forge doctor --gradle-distribution-version VERSION [DIRECTORY]` checks whether the Gradle Wrapper declares the distribution version you expect. The directory defaults to the current directory and accepts OS-native paths. Use `forge doctor --gradle-distribution-version VERSION -- DIRECTORY` for a path beginning with a hyphen. Choose exactly one version option. Invalid versions, duplicate or mixed options, and extra arguments are rejected before opening the project. This mode never reads stdin.
+
+`VERSION` is a bare stable version, at most 32 ASCII bytes. Use two or three dot-separated components before Gradle 9, and exactly three from Gradle 9 onward. Each component is in `0..=2147483647`, without leading zeros. URLs, aliases, prefixes, signs, whitespace, suffixes, and non-ASCII digits are not accepted.
+
+Forge reads only `gradle/wrapper/gradle-wrapper.properties` under the selected root. It uses the same handle-relative reader, 1 MiB limit, and [Java properties and distribution interpretation](#gradle-properties) as `requirements`. The report identifies the expected version, the declared version when recognized, and the source file and `distributionUrl` field. The comparison preserves the supplied component count: `8.14` and `8.14.0` differ. The `-bin` and `-all` archives select the same version for this check. A match does not verify an installed version, artifact integrity, wrapper execution, JVM compatibility, or buildability.
+
+A missing file or field or an unsupported declaration yields an explanation without a comparison. Malformed, oversized, or inaccessible input, an unsupported final file type, and a non-traversable parent are failures. Reports go to stdout and errors to stderr without rejected arguments, raw URLs, file contents, or user paths. Output failure overrides a normal result.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | The declared version matches the expected pin exactly. |
+| `1` | Project input or output failure. |
+| `2` | Invalid command-line usage. |
+| `3` | The supported declared version differs from the expected pin. |
+| `4` | No supported distribution version was declared, without an input failure. |
 
 ## Gradle daemon JVM version diagnostic
 
