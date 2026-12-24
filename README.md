@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a cross-platform command-line tool for development environment diagnostics. `forge inspect` identifies candidate ecosystems using only marker metadata. `forge requirements` reports explicit Rust, Gradle distribution, and Gradle daemon JVM declarations from fixed configuration files. Neither command checks installed tools.
+Forge is a cross-platform command-line tool for development environment diagnostics. `forge inspect` identifies candidate ecosystems using only marker metadata. `forge requirements` reports explicit Rust, Gradle distribution, Gradle daemon JVM, and CMake declarations from fixed configuration files. Neither command checks installed tools.
 
 `forge inspect` checks the current directory. Use `forge inspect DIRECTORY` to check a different directory, `forge inspect -- DIRECTORY` for a path beginning with a hyphen, or `forge inspect --help` for help.
 
@@ -27,13 +27,14 @@ Declared requirements:
 Local environment has not been evaluated.
 ```
 
-`forge requirements` accepts the same directory arguments as `inspect`, including `-- DIRECTORY`. It can report Rust and Gradle declarations together, with a source file and field for each:
+`forge requirements` accepts the same directory arguments as `inspect`, including `-- DIRECTORY`. It can report declarations together, with a source file and field for each:
 
 - `Cargo.toml`: the package's minimum Rust compiler version. Forge does not resolve workspace inheritance or read `rust-toolchain.toml`.
 - `gradle/wrapper/gradle-wrapper.properties`: the selected distribution version from a supported official stable-release URL. This does not require a global `gradle` executable or verify the distribution or wrapper.
 - `gradle/gradle-daemon-jvm.properties`: the declared daemon JVM language version, not a Java minimum or the JVM used to launch Gradle. Compilation toolchains, source/target compatibility, other daemon criteria, and the installed environment are not evaluated.
+- `CMakeLists.txt`: a literal leading `cmake_minimum_required(VERSION 3.20)` or range such as `cmake_minimum_required(VERSION 3.20...4.0)`. The optional endpoint is policy compatibility information, not an upper bound on CMake versions. Forge does not evaluate dynamic declarations, validate the script, or infer C/C++ compiler or language-standard requirements.
 
-Forge does not execute builds, contact download URLs, or infer Java compatibility from the distribution. See the [specification](docs/specification.md#declared-requirements) for accepted formats, input limits, and how partial results are reported.
+Forge does not execute builds or CMake, contact download URLs, or infer Java compatibility from the distribution. See the [specification](docs/specification.md#declared-requirements) for accepted formats, input limits, exit statuses, and how partial results are reported.
 
 The executable is named `forge`, the same as [Foundry's CLI](https://www.getfoundry.sh/introduction/installation). `cargo run` uses the binary from this checkout rather than a `forge` on your `PATH`.
 

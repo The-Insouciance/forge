@@ -3,6 +3,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 pub(crate) const CARGO_MANIFEST: &str = "Cargo.toml";
+pub(crate) const CMAKE_LISTS: &str = "CMakeLists.txt";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SkipReason {
