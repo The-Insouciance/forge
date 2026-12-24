@@ -1,5 +1,7 @@
 use std::fs;
 use std::io::{self, Seek, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -53,6 +55,22 @@ impl Drop for Fixture {
 
 fn forge() -> Command {
     Command::new(env!("CARGO_BIN_EXE_forge"))
+}
+
+#[cfg(unix)]
+fn disabled_output() -> (UnixStream, Stdio) {
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+
+    let (peer, mut writer) = UnixStream::pair().unwrap();
+    // Disable writes on the socket itself. Callers keep the peer alive until
+    // the child exits, so this does not depend on when the peer closes.
+    writer.shutdown(Shutdown::Write).unwrap();
+    let error = writer
+        .write_all(b"probe")
+        .expect_err("the disabled writer accepted output");
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    (peer, Stdio::from(OwnedFd::from(writer)))
 }
 
 fn assert_rejected(output: Output) {
@@ -940,14 +958,9 @@ fn doctor_input_failures_are_redacted_and_not_reported_as_unknown() {
 #[cfg(unix)]
 #[test]
 fn doctor_output_failure_overrides_normal_outcomes() {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-
     let fixture = Fixture::new();
     let run = |supplied| {
-        let (reader, writer) = UnixStream::pair().unwrap();
-        drop(reader);
-        let stdout: OwnedFd = writer.into();
+        let (_peer, stdout) = disabled_output();
         doctor(supplied)
             .arg(&fixture.0)
             .stdout(stdout)
@@ -1229,16 +1242,11 @@ fn doctor_validates_arguments_and_only_reads_stdin_for_the_stdin_mode() {
 #[cfg(unix)]
 #[test]
 fn doctor_stdin_output_failure_overrides_normal_outcomes() {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-
     let fixture = Fixture::new();
     fixture.write("Cargo.toml", RUST_MANIFEST);
     for record in ["rustc 1.85.0\n", "rustc 1.84.0\n", "rustc 1.85.0-beta.1\n"] {
         fixture.write("version", record.as_bytes());
-        let (reader, writer) = UnixStream::pair().unwrap();
-        drop(reader);
-        let stdout: OwnedFd = writer.into();
+        let (_peer, stdout) = disabled_output();
         let output = doctor_stdin()
             .arg(&fixture.0)
             .stdin(fs::File::open(fixture.0.join("version")).unwrap())
@@ -1516,13 +1524,8 @@ fn requirements_report_manifest_permissions_without_revealing_paths() {
 #[cfg(unix)]
 #[test]
 fn requirements_fail_if_stdout_cannot_be_written() {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-
     let fixture = Fixture::new();
-    let (reader, writer) = UnixStream::pair().unwrap();
-    drop(reader);
-    let stdout: OwnedFd = writer.into();
+    let (_peer, stdout) = disabled_output();
     let output = forge()
         .arg("requirements")
         .arg(&fixture.0)
@@ -1645,13 +1648,8 @@ fn requirements_report_a_windows_cmake_sharing_denial_as_inaccessible() {
 #[cfg(unix)]
 #[test]
 fn inspection_returns_status_one_when_output_cannot_be_written() {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-
     let fixture = Fixture::new();
-    let (reader, writer) = UnixStream::pair().unwrap();
-    drop(reader);
-    let stdout: OwnedFd = writer.into();
+    let (_stdout_peer, stdout) = disabled_output();
     let output = forge()
         .arg("inspect")
         .arg(&fixture.0)
@@ -1662,9 +1660,7 @@ fn inspection_returns_status_one_when_output_cannot_be_written() {
     assert!(output.stdout.is_empty());
     assert!(output.stderr.is_empty());
 
-    let (reader, writer) = UnixStream::pair().unwrap();
-    drop(reader);
-    let stderr: OwnedFd = writer.into();
+    let (_stderr_peer, stderr) = disabled_output();
     let output = forge()
         .args(["inspect", "--unknown"])
         .stderr(stderr)
@@ -1954,16 +1950,12 @@ fn doctor_gradle_rejects_links_and_unreadable_files_beneath_the_root() {
 #[cfg(unix)]
 #[test]
 fn doctor_gradle_output_failure_overrides_normal_outcomes() {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-
     let fixture = gradle_fixture();
     let run = |version| {
-        let (reader, writer) = UnixStream::pair().unwrap();
-        drop(reader);
+        let (_peer, stdout) = disabled_output();
         doctor_gradle(version)
             .arg(&fixture.0)
-            .stdout(OwnedFd::from(writer))
+            .stdout(stdout)
             .output()
             .unwrap()
     };
@@ -2749,17 +2741,12 @@ fn doctor_cmake_reports_redacted_input_and_resource_failures() {
 #[cfg(unix)]
 #[test]
 fn doctor_cmake_output_failure_overrides_normal_outcomes() {
-    use std::net::Shutdown;
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-
     let fixture = Fixture::new();
     let run = |version| {
-        let (_reader, writer) = UnixStream::pair().unwrap();
-        writer.shutdown(Shutdown::Write).unwrap();
+        let (_peer, stdout) = disabled_output();
         doctor_cmake(version)
             .arg(&fixture.0)
-            .stdout(OwnedFd::from(writer))
+            .stdout(stdout)
             .output()
             .unwrap()
     };
