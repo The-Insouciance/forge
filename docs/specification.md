@@ -87,21 +87,33 @@ Forge never runs CMake or follows `include()` or `add_subdirectory()`. It does n
 
 ## Rust version diagnostic
 
-`forge doctor --rustc-version VERSION [DIRECTORY]` compares the version you supply with the minimum declared in the selected root's `Cargo.toml`. The version is required. As with `requirements`, the directory defaults to the current directory and paths are OS-native; use `forge doctor --rustc-version VERSION -- DIRECTORY` for a path beginning with a hyphen. `forge doctor -h` and `forge doctor --help` print usage.
+`forge doctor --rustc-version VERSION [DIRECTORY]` and `forge doctor --rustc-version-stdin [DIRECTORY]` compare a version you supply with the minimum declared in the selected root's `Cargo.toml`. Choose exactly one version source. As with `requirements`, the directory defaults to the current directory and paths are OS-native. Use `-- DIRECTORY` after the version option (and its value, if any) for a path beginning with a hyphen. `forge doctor -h` and `forge doctor --help` print usage. Duplicate or mixed flags and extra arguments are rejected before reading stdin or opening the project. Help, the explicit version option, and other commands do not read stdin.
 
 `VERSION` must have exactly three dot-separated ASCII decimal components with no leading zeroes except zero itself. Each component must fit in an unsigned 64-bit integer, and the entire argument is limited to 62 bytes. Prefixes, signs, whitespace, prerelease and build suffixes, non-Unicode values, duplicate options, and extra arguments are usage errors. Rejected values are not echoed.
 
-The diagnostic uses the same bounded reader and [Cargo interpretation](#rust-requirements) as `requirements`, including normalization of omitted manifest components to zero. It reads only `Cargo.toml`, not Gradle or CMake inputs. It compares the components numerically in major, minor, patch order. The report identifies the declared minimum, its file and field, and the user-provided version. Forge does not detect or verify a compiler, and meeting the minimum does not establish buildability or full project compatibility.
+Stdin accepts one ASCII record in this subset of [non-verbose `rustc --version`](https://doc.rust-lang.org/stable/rustc/command-line-arguments.html#-v--version-print-a-version) output. The brackets below indicate optional parts, not literal brackets:
+
+```text
+rustc VERSION[SUFFIX][ (HASH DATE)]
+```
+
+- Separators are single ASCII spaces. `VERSION` follows the same numeric rules as the explicit argument. A record with no suffix supplies a stable version for comparison.
+- The recognized suffixes are `-nightly`, `-dev`, `-beta`, and `-beta.N`. `N` is an unsigned 32-bit ASCII decimal with no leading zeroes except zero itself. These channels do not produce a comparison. Forge does not treat the numeric part of a prerelease as stable.
+- If present, `HASH` must be 9–40 lowercase hexadecimal digits, and `DATE` must be a valid Gregorian date written `YYYY-MM-DD` with a year from 0001 to 9999. Forge does not verify or report this metadata.
+- End with LF, CRLF, or EOF immediately after the complete record. The limit is 140 bytes including any line ending; Forge checks at most one extra byte for overflow. A terminal is a usage error. For redirected input, Forge waits for EOF to rule out trailing data unless the input exceeds the limit. A pipe whose writer never closes can block; there is no timeout.
+- Bare versions, other suffixes, build metadata, custom descriptions, leading or trailing whitespace, NUL, invalid encoding, multiple lines (including verbose output), and extra text are input errors. A custom compiler or a recording can still emit text that matches the grammar; the format does not establish provenance.
+
+The diagnostic uses the same bounded reader and [Cargo interpretation](#rust-requirements) as `requirements`, including normalization of omitted manifest components to zero. It reads only `Cargo.toml`, not Gradle or CMake inputs. It compares stable components numerically in major, minor, patch order. The report identifies the declared minimum, its file and field, and the version source. Forge does not detect or verify a compiler, and meeting the minimum does not establish buildability or full project compatibility.
 
 If the manifest is missing, has no declared minimum, is a virtual workspace, inherits the minimum, uses unsupported syntax, or was skipped, the report explains why no comparison could be made. Invalid or inaccessible data and resource failures are errors, not unknown results. Normal results go to stdout; errors go to stderr without raw input or user paths. Output failure takes precedence over a normal result.
 
 | Exit status | Meaning |
 | --- | --- |
-| `0` | The supplied version meets the declared Rust minimum. |
-| `1` | Input, parsing, resource, filesystem, or output failure. |
-| `2` | Invalid command-line usage. |
-| `3` | The supplied version is below the declared Rust minimum. |
-| `4` | No definitive comparison is possible without an input failure. |
+| `0` | The supplied stable version meets the declared Rust minimum. |
+| `1` | Malformed, oversized or unreadable stdin, project input failure, or output failure. |
+| `2` | Invalid command-line usage or terminal stdin in stdin mode. |
+| `3` | The supplied stable version is below the declared Rust minimum. |
+| `4` | No definitive comparison is possible without an input failure, including for a recognized but unsupported compiler channel. |
 
 ## Diagnostic boundaries
 
