@@ -1,6 +1,6 @@
 # Forge specification
 
-Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, interpretation of explicit Rust, Gradle, and CMake declarations, and comparison of supplied versions with a declared Rust minimum or Gradle daemon JVM language version. It does not inspect the installed environment.
+Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, interpretation of explicit Rust, Gradle, and CMake declarations, and comparison of supplied versions with a declared Rust or CMake minimum or an exact Gradle daemon JVM language version. It does not inspect the installed environment.
 
 ## Project discovery
 
@@ -132,6 +132,24 @@ A missing file or field, or a recognized but unsupported declaration, yields an 
 | `2` | Invalid command-line usage. |
 | `3` | The supplied language version differs from the declared one, whether lower or higher. |
 | `4` | No definitive comparison is possible without an input failure. |
+
+## CMake version diagnostic
+
+`forge doctor --cmake-version VERSION [DIRECTORY]` compares a CMake version you supply with the declared minimum in the selected root's `CMakeLists.txt`. The directory defaults to the current directory and accepts OS-native paths. Use `forge doctor --cmake-version VERSION -- DIRECTORY` for a path beginning with a hyphen. Choose exactly one version source. Duplicate or mixed options, invalid versions, and extra arguments are rejected before opening the project or reading any stdin. This mode never reads stdin.
+
+`VERSION` must have two to four dot-separated ASCII decimal components, each in `0..=4294967295`, with no leading zeros except zero itself and at most 43 bytes total. Empty components, signs, whitespace, prefixes, suffixes, ranges, overflow, and non-Unicode values are usage errors. This is a narrow numeric argument format, not a parser for all [CMake release and development version strings](https://cmake.org/cmake/help/latest/variable/CMAKE_VERSION.html). The argument rules do not change which declarations Forge accepts in project files.
+
+Forge uses the same handle-relative reader, 1 MiB size limit, and [leading declaration interpreter](#cmake-requirements) as `requirements` and reads no other file. It compares the four components in order, treating omitted ones as zero: `3.20`, `3.20.0`, and `3.20.0.0` compare equally. The report identifies the supplied version, the declared minimum, and its source file and field. It shows the declared policy compatibility version separately when present. For `3.20...4.0`, `4.1.0` meets the minimum because `3.20` is the only runtime threshold. Forge does not check whether CMake is installed, evaluate effective policies, or determine whether configuration or compilation will succeed.
+
+A missing file, no declaration, or unsupported leading syntax yields an explanation without a definitive comparison. Forge does not look for another declaration after unsupported syntax. A malformed declaration (including a reversed range), invalid text, oversized or inaccessible file, or unsupported file type is a failure. Reports go to stdout, and errors go to stderr without rejected arguments, raw project text, or user paths. Output failure takes precedence over a normal result.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | The supplied version meets or exceeds the declared CMake minimum. |
+| `1` | Project input or output failure. |
+| `2` | Invalid command-line usage. |
+| `3` | The supplied version is below the declared CMake minimum. |
+| `4` | No supported CMake minimum can be established without an input failure. |
 
 ## Diagnostic boundaries
 

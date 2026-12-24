@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cargo_requirements::{InterpretationError, RUST_VERSION_SOURCE, Requirement, RustVersion};
-use cmake_requirements::{Declaration as CMakeDeclaration, Error as CMakeError, MINIMUM_FIELD};
+use cmake_requirements::{
+    Declaration as CMakeDeclaration, Error as CMakeError, MINIMUM_FIELD, Version as CMakeVersion,
+};
 use compiler_stdin::{CompilerVersion, InputError};
 use discovery::{Ecosystem, EcosystemObservation, Observation};
 use filesystem::SkipReason;
@@ -36,11 +38,12 @@ Usage: forge [OPTION]
        forge doctor --rustc-version VERSION [DIRECTORY]
        forge doctor --rustc-version-stdin [DIRECTORY]
        forge doctor --gradle-daemon-jvm-version VERSION [DIRECTORY]
+       forge doctor --cmake-version VERSION [DIRECTORY]
 
 Commands:
   inspect        Identify candidate project ecosystems
   requirements   Report explicitly declared project requirements
-  doctor         Compare a supplied Rust compiler or Java language version with its declaration
+  doctor         Compare supplied Rust, Java, or CMake versions with project declarations
 
 Options:
   -h, --help     Print help
@@ -73,15 +76,20 @@ Usage: forge doctor --rustc-version VERSION [DIRECTORY]
        forge doctor --rustc-version-stdin -- DIRECTORY
        forge doctor --gradle-daemon-jvm-version VERSION [DIRECTORY]
        forge doctor --gradle-daemon-jvm-version VERSION -- DIRECTORY
+       forge doctor --cmake-version VERSION [DIRECTORY]
+       forge doctor --cmake-version VERSION -- DIRECTORY
 
-Compare a supplied Rust compiler version with the minimum in Cargo.toml, or
-check for an exact match with toolchainVersion in gradle/gradle-daemon-jvm.properties.
+Compare a supplied Rust compiler version with the minimum in Cargo.toml, a Java
+language version with toolchainVersion in gradle/gradle-daemon-jvm.properties
+(exact match), or a CMake version with the declared minimum in CMakeLists.txt.
 DIRECTORY defaults to the current directory. No installed tools are checked.
 
 Options:
   --rustc-version VERSION             MAJOR.MINOR.PATCH (up to 62 ASCII bytes)
   --rustc-version-stdin               Read one non-verbose rustc --version record from stdin
   --gradle-daemon-jvm-version VERSION  ASCII decimal 1..=2147483647, no leading zeros
+  --cmake-version VERSION             2–4 dot-separated ASCII decimal components
+                                      (0..=4294967295 each, no leading zeros, up to 43 bytes)
   -h, --help                          Print help
 
 Choose exactly one version source. For stdin, pipe or redirect a record (up to
@@ -208,10 +216,24 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
             };
             Some(SuppliedVersion::GradleArgument(version))
         }
+        Some(flag) if flag == "--cmake-version" => {
+            let version = arguments.next();
+            let Some(version) = version
+                .as_deref()
+                .and_then(OsStr::to_str)
+                .and_then(CMakeVersion::parse_argument)
+            else {
+                return usage_error(
+                    "doctor",
+                    "--cmake-version requires a numeric MAJOR.MINOR[.PATCH[.TWEAK]]",
+                );
+            };
+            Some(SuppliedVersion::CMakeArgument(version))
+        }
         _ => {
             return usage_error(
                 "doctor",
-                "expected --rustc-version VERSION, --rustc-version-stdin, or --gradle-daemon-jvm-version VERSION",
+                "expected --rustc-version VERSION, --rustc-version-stdin, --gradle-daemon-jvm-version VERSION, or --cmake-version VERSION",
             );
         }
     };
@@ -253,12 +275,14 @@ enum SuppliedVersion {
     RustArgument(RustVersion),
     RustStdin(CompilerVersion),
     GradleArgument(JavaLanguageVersion),
+    CMakeArgument(CMakeVersion),
 }
 
 fn doctor_command(root: &Path, supplied: &SuppliedVersion) -> ExitCode {
     let source = match supplied {
         SuppliedVersion::RustArgument(_) | SuppliedVersion::RustStdin(_) => Source::Cargo,
         SuppliedVersion::GradleArgument(_) => Source::Daemon,
+        SuppliedVersion::CMakeArgument(_) => Source::CMake,
     };
     let observation = match requirement_observations::observe_one(root, source) {
         Ok(observation) => observation,
@@ -310,6 +334,9 @@ fn write_doctor_output(
         }
         SuppliedVersion::GradleArgument(version) => {
             return write_gradle_doctor_output(output, version, state);
+        }
+        SuppliedVersion::CMakeArgument(version) => {
+            return write_cmake_doctor_output(output, version, state);
         }
     };
     if let State::Cargo(Requirement::Rust(minimum)) = state {
@@ -380,6 +407,52 @@ fn write_gradle_doctor_output(
                 "{file} is missing; no {DAEMON_FIELD} declaration was read."
             )?;
         } else if let Some(note) = requirement_note(Source::Daemon, state, false) {
+            writeln!(output, "{note}")?;
+        }
+        writeln!(output, "Result: no definitive comparison is possible.")?;
+        ExitCode::from(4)
+    };
+    output.flush()?;
+    Ok(status)
+}
+
+fn write_cmake_doctor_output(
+    output: &mut impl Write,
+    supplied: &CMakeVersion,
+    state: &State,
+) -> io::Result<ExitCode> {
+    let file = Source::CMake.path();
+    writeln!(output, "User-provided CMake version: {supplied}")?;
+    let status = if let State::CMake(CMakeDeclaration::Declared {
+        minimum,
+        policy_max,
+    }) = state
+    {
+        writeln!(
+            output,
+            "Declared CMake minimum: {minimum}\nSource: {file} {MINIMUM_FIELD}"
+        )?;
+        if let Some(version) = policy_max {
+            writeln!(output, "Declared policy compatibility version: {version}")?;
+        }
+        let (result, status) = if supplied.compare(minimum).is_lt() {
+            ("falls below", ExitCode::from(3))
+        } else {
+            ("meets", ExitCode::SUCCESS)
+        };
+        writeln!(
+            output,
+            "Result: the supplied version {result} the declared minimum.\n\
+             This check does not verify installed CMake, effective policies, or buildability."
+        )?;
+        status
+    } else {
+        if matches!(state, State::Missing) {
+            writeln!(
+                output,
+                "{file} is missing; no {MINIMUM_FIELD} declaration was read."
+            )?;
+        } else if let Some(note) = requirement_note(Source::CMake, state, false) {
             writeln!(output, "{note}")?;
         }
         writeln!(output, "Result: no definitive comparison is possible.")?;
