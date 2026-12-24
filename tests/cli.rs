@@ -92,6 +92,7 @@ fn help_flags_succeed_on_stdout() {
         assert!(help.contains("inspect"));
         assert!(help.contains("requirements"));
         assert!(help.contains("doctor"));
+        assert!(help.contains("forge doctor --gradle-distribution-version VERSION [DIRECTORY]"));
     }
 }
 
@@ -493,6 +494,12 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
         .unwrap();
     assert_doctor_error(output, 2, INVALID_COMPILER);
     let output = forge()
+        .args(["doctor", "--gradle-distribution-version"])
+        .arg(&name)
+        .output()
+        .unwrap();
+    assert_doctor_error(output, 2, INVALID_DISTRIBUTION_VERSION);
+    let output = forge()
         .args(["doctor", "--gradle-daemon-jvm-version"])
         .arg(&name)
         .output()
@@ -542,6 +549,16 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
             );
             fs::write(path.join(DAEMON_PATH), DAEMON).unwrap();
             for separator in [None, Some("--")] {
+                assert_distribution_comparison(
+                    doctor_distribution("8.14.3")
+                        .args(separator)
+                        .arg(&path)
+                        .output()
+                        .unwrap(),
+                    "8.14.3",
+                    "8.14.3",
+                    0,
+                );
                 assert_cmake_comparison(
                     doctor_cmake("4.1.0")
                         .args(separator)
@@ -596,6 +613,19 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                 assert!(output.stderr.is_ascii());
             }
             for separator in [None, Some("--")] {
+                let wrapper = doctor_distribution("8.14.3")
+                    .args(separator)
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert_eq!(wrapper.status.code(), Some(1));
+                assert!(wrapper.stdout.is_empty());
+                assert!(
+                    wrapper
+                        .stderr
+                        .starts_with(b"forge doctor: cannot inspect directory: ")
+                );
+                assert!(wrapper.stderr.is_ascii());
                 let cmake = doctor_cmake("4.1.0")
                     .args(separator)
                     .arg(&path)
@@ -845,6 +875,8 @@ fn doctor_help_and_usage_errors_do_not_echo_inputs() {
         assert!(help.contains("forge doctor --rustc-version VERSION -- DIRECTORY"));
         assert!(help.contains("forge doctor --rustc-version-stdin [DIRECTORY]"));
         assert!(help.contains("forge doctor --rustc-version-stdin -- DIRECTORY"));
+        assert!(help.contains("forge doctor --gradle-distribution-version VERSION [DIRECTORY]"));
+        assert!(help.contains("forge doctor --gradle-distribution-version VERSION -- DIRECTORY"));
         assert!(help.contains("forge doctor --gradle-daemon-jvm-version VERSION [DIRECTORY]"));
         assert!(help.contains("forge doctor --gradle-daemon-jvm-version VERSION -- DIRECTORY"));
         assert!(help.contains("forge doctor --cmake-version VERSION [DIRECTORY]"));
@@ -854,7 +886,7 @@ fn doctor_help_and_usage_errors_do_not_echo_inputs() {
         assert_doctor_error(
             forge().arg("doctor").args(args).output().unwrap(),
             2,
-            "expected --rustc-version VERSION, --rustc-version-stdin, --gradle-daemon-jvm-version VERSION, or --cmake-version VERSION; see forge doctor --help",
+            "expected --rustc-version VERSION, --rustc-version-stdin, --gradle-distribution-version VERSION, --gradle-daemon-jvm-version VERSION, or --cmake-version VERSION; see forge doctor --help",
         );
     }
     assert_doctor_error(
@@ -1119,8 +1151,9 @@ fn doctor_validates_arguments_and_only_reads_stdin_for_the_stdin_mode() {
     let fixture = Fixture::new();
     fixture.write("Cargo.toml", RUST_MANIFEST);
     fixture.write(CMAKE_PATH, CMAKE_PROJECT);
-    fs::create_dir(fixture.0.join("gradle")).unwrap();
+    fs::create_dir_all(fixture.0.join("gradle/wrapper")).unwrap();
     fixture.write(DAEMON_PATH, DAEMON);
+    fixture.write(WRAPPER_PATH, WRAPPER);
     fixture.write("input", b"private input that must not be read");
     let mut input = fs::File::open(fixture.0.join("input")).unwrap();
     let mut run = |args: &[&str]| {
@@ -1212,6 +1245,34 @@ fn doctor_validates_arguments_and_only_reads_stdin_for_the_stdin_mode() {
         run(&["doctor", "--gradle-daemon-jvm-version", "21"]),
         "21",
         "21",
+        0,
+    );
+    let distribution = ["--gradle-distribution-version", "8.14.3"];
+    for other in [
+        &distribution[..],
+        &["--rustc-version", "1.85.0"],
+        &["--rustc-version-stdin"],
+        &["--gradle-daemon-jvm-version", "21"],
+        &["--cmake-version", "4.1.0"],
+    ] {
+        for (first, second) in [(&distribution[..], other), (other, &distribution[..])] {
+            let args = [&["doctor"][..], first, second].concat();
+            assert_doctor_error(
+                run(&args),
+                2,
+                "unsupported arguments; see forge doctor --help",
+            );
+        }
+    }
+    assert_doctor_error(
+        run(&["doctor", "--gradle-distribution-version", "08.14"]),
+        2,
+        INVALID_DISTRIBUTION_VERSION,
+    );
+    assert_distribution_comparison(
+        run(&["doctor", distribution[0], distribution[1]]),
+        "8.14.3",
+        "8.14.3",
         0,
     );
     let cmake = ["--cmake-version", "4.1.0"];
@@ -1683,6 +1744,224 @@ fn gradle_fixture() -> Fixture {
     fixture
 }
 
+const INVALID_DISTRIBUTION_VERSION: &str = "--gradle-distribution-version requires a bare stable MAJOR.MINOR[.PATCH] (MAJOR.MINOR.PATCH from Gradle 9 onward); see forge doctor --help";
+
+fn doctor_distribution(version: &str) -> Command {
+    let mut command = forge();
+    command.args(["doctor", "--gradle-distribution-version", version]);
+    command
+}
+
+fn assert_distribution_comparison(output: Output, expected: &str, declared: &str, code: i32) {
+    let result = match code {
+        0 => "matches",
+        3 => "differs from",
+        _ => panic!("expected comparison status, got {code}"),
+    };
+    assert_eq!(output.status.code(), Some(code));
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        format!(
+            "Expected Gradle Wrapper distribution version: {expected}\n\
+             Declared Gradle distribution version: {declared}\n\
+             Source: {WRAPPER_PATH} distributionUrl\n\
+             Result: the declared version {result} the expected version.\n\
+             This check compares only the declared pin; it does not verify a Gradle installation or run the wrapper.\n"
+        )
+        .as_bytes()
+    );
+}
+
+#[test]
+fn doctor_distribution_compares_exact_pins_and_ignores_other_sources() {
+    let fixture = gradle_fixture();
+    fixture.write("Cargo.toml", b"[broken");
+    fixture.write(CMAKE_PATH, b"cmake_minimum_required(");
+    fixture.write(DAEMON_PATH, br"toolchainVersion=\uZZZZ");
+    fixture.write(
+        WRAPPER_PATH,
+        b"distributionUrl=https://mirror.invalid/secret\r\n\
+          distrib\\\r\n ution\\u0055rl : https\\://services.gradle.org/distributions/gradle-8.14-bin.zip",
+    );
+
+    let run = |expected| {
+        doctor_distribution(expected)
+            .arg(&fixture.0)
+            .output()
+            .unwrap()
+    };
+    for (expected, code) in [("8.14", 0), ("8.13", 3), ("8.15", 3), ("8.14.0", 3)] {
+        assert_distribution_comparison(run(expected), expected, "8.14", code);
+    }
+
+    for (declared, archive, expected, code) in [
+        ("8.14.0", "all", "8.14", 3),
+        ("9.0.0", "bin", "9.0.0", 0),
+        ("9.0.0", "all", "9.0.0", 0),
+        (
+            "2147483647.2147483647.2147483647",
+            "all",
+            "2147483647.2147483647.2147483647",
+            0,
+        ),
+    ] {
+        fixture.write(
+            WRAPPER_PATH,
+            format!("distributionUrl=https://services.gradle.org/distributions/gradle-{declared}-{archive}.zip").as_bytes(),
+        );
+        assert_distribution_comparison(run(expected), expected, declared, code);
+    }
+}
+
+#[test]
+fn doctor_distribution_validates_arguments_before_opening_the_root() {
+    let fixture = Fixture::new();
+    let missing = fixture.0.join("private-missing-root");
+    assert_doctor_error(
+        forge()
+            .args(["doctor", "--gradle-distribution-version"])
+            .output()
+            .unwrap(),
+        2,
+        INVALID_DISTRIBUTION_VERSION,
+    );
+    for version in [
+        "",
+        "latest",
+        "https://user:secret@mirror.invalid/gradle-8.14-bin.zip",
+        "8.14-bin",
+        "9.0.0-rc-1",
+        " 8.14",
+        "8.14 ",
+        "+8.14",
+        "8.０",
+        "8.014",
+        "8..14",
+        "8.14.0.0",
+        "9.0",
+        "8.2147483648",
+        "2147483647.2147483647.21474836470",
+    ] {
+        assert_doctor_error(
+            doctor_distribution(version).arg(&missing).output().unwrap(),
+            2,
+            INVALID_DISTRIBUTION_VERSION,
+        );
+    }
+    for extra in [&["extra"][..], &["--", "extra"]] {
+        assert_doctor_error(
+            doctor_distribution("8.14")
+                .arg(&missing)
+                .args(extra)
+                .output()
+                .unwrap(),
+            2,
+            "unsupported arguments; see forge doctor --help",
+        );
+    }
+    assert_doctor_error(
+        doctor_distribution("8.14").arg(missing).output().unwrap(),
+        1,
+        "cannot inspect directory: not found",
+    );
+}
+
+#[test]
+fn doctor_distribution_accepts_directory_forms_and_explains_unknown_results() {
+    let fixture = Fixture::new();
+    let project = fixture.0.join("-project");
+    fs::create_dir_all(project.join("gradle/wrapper")).unwrap();
+    let run = || {
+        doctor_distribution("8.14.3")
+            .current_dir(&project)
+            .output()
+            .unwrap()
+    };
+    let assert_unknown = |note: &str| {
+        let output = run();
+        assert_eq!(output.status.code(), Some(4));
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            output.stdout,
+            format!(
+                "Expected Gradle Wrapper distribution version: 8.14.3\n\
+                 {note}\n\
+                 Result: no definitive comparison is possible.\n"
+            )
+            .as_bytes()
+        );
+    };
+    assert_unknown(&format!(
+        "{WRAPPER_PATH} is missing; no distributionUrl declaration was read."
+    ));
+
+    let path = project.join(WRAPPER_PATH);
+    fs::write(&path, b"distributionBase=GRADLE_USER_HOME").unwrap();
+    assert_unknown(&format!(
+        "No distributionUrl declaration in {WRAPPER_PATH}."
+    ));
+    for url in [
+        "https://user:secret@mirror.invalid/gradle-8.14.3-bin.zip",
+        "https://services.gradle.org/distributions/gradle-9.0-bin.zip",
+        "https://services.gradle.org/distributions/gradle-9.0.0-rc-1-all.zip",
+    ] {
+        fs::write(&path, format!("distributionUrl={url}")).unwrap();
+        assert_unknown(&format!(
+            "{WRAPPER_PATH} distributionUrl is an unsupported distribution declaration."
+        ));
+    }
+    fs::write(&path, WRAPPER).unwrap();
+    assert_distribution_comparison(run(), "8.14.3", "8.14.3", 0);
+    assert_distribution_comparison(
+        doctor_distribution("8.14.3")
+            .args(["--", "-project"])
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap(),
+        "8.14.3",
+        "8.14.3",
+        0,
+    );
+}
+
+#[test]
+fn doctor_distribution_reports_malformed_properties_without_disclosure() {
+    let fixture = gradle_fixture();
+    for (contents, reason) in [
+        (b"distributionUrl=".as_slice(), "invalid distributionUrl declaration"),
+        (b"distributionUrl=https://services.gradle.org/distributions/gradle-private-version-bin.zip", "invalid distributionUrl declaration"),
+        (b"distributionUrl=https://services.gradle.org/distributions/gradle-8.2147483648-bin.zip", "invalid distributionUrl declaration"),
+        (b"distributionUrl=https://services.gradle.org/distributions/gradle-8.14-bin.zip\nprivate=\\uZZZZ", "malformed Java properties escape"),
+        (b"\\\n# private\n", "ambiguous Java properties continuation"),
+    ] {
+        fixture.write(WRAPPER_PATH, contents);
+        assert_doctor_error(
+            doctor_distribution("8.14").arg(&fixture.0).output().unwrap(),
+            1,
+            &format!("{WRAPPER_PATH}: {reason}"),
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_distribution_output_failure_overrides_normal_outcomes() {
+    let fixture = gradle_fixture();
+    let run = |version| {
+        let (_peer, stdout) = disabled_output();
+        doctor_distribution(version)
+            .arg(&fixture.0)
+            .stdout(stdout)
+            .output()
+            .unwrap()
+    };
+    assert_doctor_error(run("8.14.3"), 1, "cannot write report");
+    fixture.write(WRAPPER_PATH, WRAPPER);
+    assert_doctor_error(run("8.14"), 1, "cannot write report");
+    assert_doctor_error(run("8.14.3"), 1, "cannot write report");
+}
+
 const INVALID_JAVA_VERSION: &str = "--gradle-daemon-jvm-version requires a bare decimal Java language version in 1..=2147483647; see forge doctor --help";
 
 fn doctor_gradle(version: &str) -> Command {
@@ -2117,6 +2396,12 @@ fn requirements_do_not_report_a_declaration_inside_an_ambiguous_continuation() {
 #[test]
 fn requirements_enforce_each_gradle_files_size_limit() {
     let fixture = gradle_fixture();
+    let run_wrapper = || {
+        doctor_distribution("8.14.3")
+            .arg(&fixture.0)
+            .output()
+            .unwrap()
+    };
     let mut wrapper = WRAPPER.to_vec();
     wrapper.push(b'#');
     wrapper.resize(1024 * 1024, b'x');
@@ -2125,6 +2410,7 @@ fn requirements_enforce_each_gradle_files_size_limit() {
     daemon.resize(1024 * 1024, b'x');
     fixture.write(WRAPPER_PATH, &wrapper);
     fixture.write(DAEMON_PATH, &daemon);
+    assert_distribution_comparison(run_wrapper(), "8.14.3", "8.14.3", 0);
     assert_requirement_report(
         fixture.requirements(),
         &format!("Declared requirements:\n{DECLARED_GRADLE}\n{DECLARED_DAEMON}"),
@@ -2132,6 +2418,11 @@ fn requirements_enforce_each_gradle_files_size_limit() {
 
     wrapper.push(b'x');
     fixture.write(WRAPPER_PATH, &wrapper);
+    assert_doctor_error(
+        run_wrapper(),
+        1,
+        &format!("{WRAPPER_PATH}: properties file exceeds 1 MiB"),
+    );
     assert_partial_requirements(
         fixture.requirements(),
         &format!("Declared requirements:\n{DECLARED_DAEMON}"),
@@ -2148,20 +2439,44 @@ fn requirements_enforce_each_gradle_files_size_limit() {
 #[test]
 fn requirements_reject_non_directory_parents_and_directory_final_entries() {
     let fixture = Fixture::new();
+    let run_wrapper = || {
+        doctor_distribution("8.14.3")
+            .arg(&fixture.0)
+            .output()
+            .unwrap()
+    };
     fixture.write("gradle", b"private path");
     let output = fixture.requirements();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let reason = "parent is not a traversable directory (unsupported file type)";
     assert_eq!(output.stderr, format!("forge requirements: cannot read {WRAPPER_PATH}: {reason}\nforge requirements: cannot read {DAEMON_PATH}: {reason}\n").as_bytes());
+    assert_doctor_error(
+        run_wrapper(),
+        1,
+        &format!("cannot read {WRAPPER_PATH}: {reason}"),
+    );
 
     fs::remove_file(fixture.0.join("gradle")).unwrap();
+    fs::create_dir(fixture.0.join("gradle")).unwrap();
+    fixture.write("gradle/wrapper", b"not a directory");
+    assert_doctor_error(
+        run_wrapper(),
+        1,
+        &format!("cannot read {WRAPPER_PATH}: {reason}"),
+    );
+    fs::remove_file(fixture.0.join("gradle/wrapper")).unwrap();
     fs::create_dir_all(fixture.0.join(WRAPPER_PATH)).unwrap();
     fixture.write(DAEMON_PATH, DAEMON);
     assert_partial_requirements(
         fixture.requirements(),
         &format!("Declared requirements:\n{DECLARED_DAEMON}"),
         &format!("forge requirements: cannot read {WRAPPER_PATH}: directory\n"),
+    );
+    assert_doctor_error(
+        run_wrapper(),
+        1,
+        &format!("cannot read {WRAPPER_PATH}: directory"),
     );
 }
 
@@ -2175,11 +2490,23 @@ fn requirements_follow_root_aliases_but_not_nested_links() {
     outside.write(WRAPPER_PATH, WRAPPER);
 
     let fixture = Fixture::new();
+    let run_wrapper = || {
+        doctor_distribution("8.14.3")
+            .arg(&fixture.0)
+            .output()
+            .unwrap()
+    };
     let alias = fixture.0.join("alias");
     symlink(&outside.0, &alias).unwrap();
     assert_requirement_report(
-        forge().arg("requirements").arg(alias).output().unwrap(),
+        forge().arg("requirements").arg(&alias).output().unwrap(),
         &format!("Declared requirements:\n{DECLARED_GRADLE}\n{DECLARED_DAEMON}"),
+    );
+    assert_distribution_comparison(
+        doctor_distribution("8.14.3").arg(alias).output().unwrap(),
+        "8.14.3",
+        "8.14.3",
+        0,
     );
 
     symlink(outside.0.join("gradle"), fixture.0.join("gradle")).unwrap();
@@ -2188,6 +2515,11 @@ fn requirements_follow_root_aliases_but_not_nested_links() {
     assert!(result.stdout.is_empty());
     let reason = "parent is not a traversable directory (symbolic link)";
     assert_eq!(result.stderr, format!("forge requirements: cannot read {WRAPPER_PATH}: {reason}\nforge requirements: cannot read {DAEMON_PATH}: {reason}\n").as_bytes());
+    assert_doctor_error(
+        run_wrapper(),
+        1,
+        &format!("cannot read {WRAPPER_PATH}: {reason}"),
+    );
 
     fs::remove_file(fixture.0.join("gradle")).unwrap();
     fs::create_dir(fixture.0.join("gradle")).unwrap();
@@ -2202,6 +2534,11 @@ fn requirements_follow_root_aliases_but_not_nested_links() {
         &format!("Declared requirements:\n{DECLARED_DAEMON}"),
         &format!("forge requirements: cannot read {WRAPPER_PATH}: {reason}\n"),
     );
+    assert_doctor_error(
+        run_wrapper(),
+        1,
+        &format!("cannot read {WRAPPER_PATH}: {reason}"),
+    );
 
     fs::remove_file(fixture.0.join("gradle/wrapper")).unwrap();
     fs::create_dir(fixture.0.join("gradle/wrapper")).unwrap();
@@ -2210,6 +2547,11 @@ fn requirements_follow_root_aliases_but_not_nested_links() {
         fixture.requirements(),
         &format!("Declared requirements:\n{DECLARED_DAEMON}"),
         &format!("forge requirements: cannot read {WRAPPER_PATH}: symbolic link\n"),
+    );
+    assert_doctor_error(
+        run_wrapper(),
+        1,
+        &format!("cannot read {WRAPPER_PATH}: symbolic link"),
     );
 }
 
@@ -2235,6 +2577,13 @@ fn requirements_refuse_nested_fifo_and_denied_file_without_losing_cargo() {
         DECLARED_RUST,
         &format!("forge requirements: cannot read {WRAPPER_PATH}: unsupported file type\n"),
     );
+    let mut command = doctor_distribution("8.14.3");
+    command.arg(&fixture.0);
+    assert_doctor_error(
+        bounded_output(command),
+        1,
+        &format!("cannot read {WRAPPER_PATH}: unsupported file type"),
+    );
     fs::remove_file(&path).unwrap();
     fixture.write(WRAPPER_PATH, WRAPPER);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
@@ -2243,6 +2592,14 @@ fn requirements_refuse_nested_fifo_and_denied_file_without_losing_cargo() {
             fixture.requirements(),
             DECLARED_RUST,
             &format!("forge requirements: cannot read {WRAPPER_PATH}: permission denied\n"),
+        );
+        assert_doctor_error(
+            doctor_distribution("8.14.3")
+                .arg(&fixture.0)
+                .output()
+                .unwrap(),
+            1,
+            &format!("cannot read {WRAPPER_PATH}: permission denied"),
         );
     }
 }
@@ -2271,9 +2628,43 @@ fn requirements_reject_nested_windows_junctions() {
     assert_eq!(output.stderr, format!("forge requirements: cannot read {WRAPPER_PATH}: {reason}\nforge requirements: cannot read {DAEMON_PATH}: {reason}\n").as_bytes());
     let output = doctor_gradle("21").arg(&fixture.0).output().unwrap();
     assert_doctor_error(output, 1, &format!("cannot read {DAEMON_PATH}: {reason}"));
+    let run_wrapper = || {
+        doctor_distribution("8.14.3")
+            .arg(&fixture.0)
+            .output()
+            .unwrap()
+    };
+    assert_doctor_error(
+        run_wrapper(),
+        1,
+        &format!("cannot read {WRAPPER_PATH}: {reason}"),
+    );
 
     fs::remove_dir(fixture.0.join("gradle")).unwrap();
-    fs::create_dir(fixture.0.join("gradle")).unwrap();
+    let wrapper = fixture.0.join("gradle/wrapper");
+    fs::create_dir_all(&wrapper).unwrap();
+    let junction = Command::new("cmd")
+        .args([
+            "/D",
+            "/C",
+            "mklink",
+            "/J",
+            "gradle-wrapper.properties",
+            r"..\..\outside",
+        ])
+        .current_dir(wrapper)
+        .output()
+        .unwrap();
+    assert!(
+        junction.status.success(),
+        "could not create the wrapper junction fixture"
+    );
+    assert_doctor_error(
+        run_wrapper(),
+        1,
+        &format!("cannot read {WRAPPER_PATH}: Windows reparse point"),
+    );
+
     let junction = Command::new("cmd")
         .args([
             "/D",

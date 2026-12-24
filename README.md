@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a cross-platform command-line tool for development environment diagnostics. `forge inspect` identifies candidate ecosystems using only marker metadata. `forge requirements` reports explicit Rust, Gradle distribution, Gradle daemon JVM, and CMake declarations from fixed configuration files. `forge doctor` compares a supplied Rust or CMake version with the project's declared minimum, or a Java language version with its declared Gradle daemon JVM language version. None of these commands checks installed tools.
+Forge is a cross-platform command-line tool for development environment diagnostics. `forge inspect` identifies candidate ecosystems using only marker metadata. `forge requirements` reports explicit Rust, Gradle distribution, Gradle daemon JVM, and CMake declarations from fixed configuration files. `forge doctor` checks a Rust or CMake minimum, a Gradle Wrapper distribution pin, or a Gradle daemon JVM language version against a value you supply. None of these commands checks installed tools.
 
 `forge inspect` checks the current directory. Use `forge inspect DIRECTORY` to check a different directory, `forge inspect -- DIRECTORY` for a path beginning with a hyphen, or `forge inspect --help` for help.
 
@@ -60,6 +60,14 @@ To compare ordinary `rustc --version` output, run a compiler you already trust b
 ```
 
 You run the compiler; Forge only reads its text. You can also redirect a saved record with `< version.txt`. In either case the text is not proof of what is installed, and a result of “meets” does not prove the project will build. Forge rejects terminal input, reads at most 140 bytes plus one overflow-detection byte, and requires EOF to confirm there are no extra lines. A pipe whose writer never closes can block; there is no timeout. See the [Rust version diagnostic specification](docs/specification.md#rust-version-diagnostic) for accepted records and exit statuses.
+
+For example, in a GitHub Actions job that already has Forge available, check the Android project's wrapper pin before running the build:
+
+```sh
+forge doctor --gradle-distribution-version 8.14.3 "$GITHUB_WORKSPACE/android"
+```
+
+This succeeds when `distributionUrl` selects exactly `8.14.3` from a supported official URL. Either the `-bin` or `-all` archive matches; `8.14` and `8.14.0` are different pins. The [wrapper distribution diagnostic](docs/specification.md#gradle-distribution-version-diagnostic) reads only `gradle/wrapper/gradle-wrapper.properties`, never stdin. It does not download or verify an artifact or run the wrapper.
 
 If a project declares `toolchainVersion=17` in `gradle/gradle-daemon-jvm.properties`, try:
 

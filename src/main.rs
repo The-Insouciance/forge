@@ -23,7 +23,7 @@ use compiler_stdin::{CompilerVersion, InputError};
 use discovery::{Ecosystem, EcosystemObservation, Observation};
 use filesystem::SkipReason;
 use gradle_requirements::{
-    DAEMON_FIELD, DISTRIBUTION_FIELD, Declaration, GradleError, JavaLanguageVersion,
+    DAEMON_FIELD, DISTRIBUTION_FIELD, Declaration, GradleError, GradleVersion, JavaLanguageVersion,
 };
 use properties::ParseError;
 use requirement_input::{ReadError, Source};
@@ -37,13 +37,14 @@ Usage: forge [OPTION]
        forge requirements [DIRECTORY]
        forge doctor --rustc-version VERSION [DIRECTORY]
        forge doctor --rustc-version-stdin [DIRECTORY]
+       forge doctor --gradle-distribution-version VERSION [DIRECTORY]
        forge doctor --gradle-daemon-jvm-version VERSION [DIRECTORY]
        forge doctor --cmake-version VERSION [DIRECTORY]
 
 Commands:
   inspect        Identify candidate project ecosystems
   requirements   Report explicitly declared project requirements
-  doctor         Compare supplied Rust, Java, or CMake versions with project declarations
+  doctor         Compare supplied Rust, Gradle, Java, or CMake versions with project declarations
 
 Options:
   -h, --help     Print help
@@ -74,23 +75,27 @@ Usage: forge doctor --rustc-version VERSION [DIRECTORY]
        forge doctor --rustc-version VERSION -- DIRECTORY
        forge doctor --rustc-version-stdin [DIRECTORY]
        forge doctor --rustc-version-stdin -- DIRECTORY
+       forge doctor --gradle-distribution-version VERSION [DIRECTORY]
+       forge doctor --gradle-distribution-version VERSION -- DIRECTORY
        forge doctor --gradle-daemon-jvm-version VERSION [DIRECTORY]
        forge doctor --gradle-daemon-jvm-version VERSION -- DIRECTORY
        forge doctor --cmake-version VERSION [DIRECTORY]
        forge doctor --cmake-version VERSION -- DIRECTORY
 
-Compare a supplied Rust compiler version with the minimum in Cargo.toml, a Java
-language version with toolchainVersion in gradle/gradle-daemon-jvm.properties
-(exact match), or a CMake version with the declared minimum in CMakeLists.txt.
+Compare a supplied Rust or CMake version with the declared minimum in Cargo.toml
+or CMakeLists.txt. Check for an exact match against an expected Gradle Wrapper
+distribution version or a supplied Gradle daemon JVM language version.
 DIRECTORY defaults to the current directory. No installed tools are checked.
 
 Options:
-  --rustc-version VERSION             MAJOR.MINOR.PATCH (up to 62 ASCII bytes)
-  --rustc-version-stdin               Read one non-verbose rustc --version record from stdin
-  --gradle-daemon-jvm-version VERSION  ASCII decimal 1..=2147483647, no leading zeros
-  --cmake-version VERSION             2–4 dot-separated ASCII decimal components
-                                      (0..=4294967295 each, no leading zeros, up to 43 bytes)
-  -h, --help                          Print help
+  --rustc-version VERSION                MAJOR.MINOR.PATCH (up to 62 ASCII bytes)
+  --rustc-version-stdin                  Read one non-verbose rustc --version record from stdin
+  --gradle-distribution-version VERSION  MAJOR.MINOR[.PATCH] before Gradle 9; MAJOR.MINOR.PATCH otherwise
+                                         (0..=2147483647 each, no leading zeros, up to 32 ASCII bytes)
+  --gradle-daemon-jvm-version VERSION    ASCII decimal 1..=2147483647, no leading zeros
+  --cmake-version VERSION                2–4 dot-separated ASCII decimal components
+                                         (0..=4294967295 each, no leading zeros, up to 43 bytes)
+  -h, --help                             Print help
 
 Choose exactly one version source. For stdin, pipe or redirect a record (up to
 140 bytes); Forge reads through EOF unless the input exceeds the limit.
@@ -202,6 +207,20 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
             Some(SuppliedVersion::RustArgument(version))
         }
         Some(flag) if flag == "--rustc-version-stdin" => None,
+        Some(flag) if flag == "--gradle-distribution-version" => {
+            let version = arguments.next();
+            let Some(version) = version
+                .as_deref()
+                .map(OsStr::as_encoded_bytes)
+                .and_then(GradleVersion::parse_argument)
+            else {
+                return usage_error(
+                    "doctor",
+                    "--gradle-distribution-version requires a bare stable MAJOR.MINOR[.PATCH] (MAJOR.MINOR.PATCH from Gradle 9 onward)",
+                );
+            };
+            Some(SuppliedVersion::GradleDistribution(version))
+        }
         Some(flag) if flag == "--gradle-daemon-jvm-version" => {
             let version = arguments.next();
             let Some(version) = version
@@ -233,7 +252,7 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
         _ => {
             return usage_error(
                 "doctor",
-                "expected --rustc-version VERSION, --rustc-version-stdin, --gradle-daemon-jvm-version VERSION, or --cmake-version VERSION",
+                "expected --rustc-version VERSION, --rustc-version-stdin, --gradle-distribution-version VERSION, --gradle-daemon-jvm-version VERSION, or --cmake-version VERSION",
             );
         }
     };
@@ -274,6 +293,7 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
 enum SuppliedVersion {
     RustArgument(RustVersion),
     RustStdin(CompilerVersion),
+    GradleDistribution(GradleVersion),
     GradleArgument(JavaLanguageVersion),
     CMakeArgument(CMakeVersion),
 }
@@ -281,6 +301,7 @@ enum SuppliedVersion {
 fn doctor_command(root: &Path, supplied: &SuppliedVersion) -> ExitCode {
     let source = match supplied {
         SuppliedVersion::RustArgument(_) | SuppliedVersion::RustStdin(_) => Source::Cargo,
+        SuppliedVersion::GradleDistribution(_) => Source::Wrapper,
         SuppliedVersion::GradleArgument(_) => Source::Daemon,
         SuppliedVersion::CMakeArgument(_) => Source::CMake,
     };
@@ -332,6 +353,9 @@ fn write_doctor_output(
             )?;
             None
         }
+        SuppliedVersion::GradleDistribution(version) => {
+            return write_distribution_doctor_output(output, version, state);
+        }
         SuppliedVersion::GradleArgument(version) => {
             return write_gradle_doctor_output(output, version, state);
         }
@@ -366,6 +390,46 @@ fn write_doctor_output(
     writeln!(output, "Result: no definitive comparison is possible.")?;
     output.flush()?;
     Ok(ExitCode::from(4))
+}
+
+fn write_distribution_doctor_output(
+    output: &mut impl Write,
+    expected: &GradleVersion,
+    state: &State,
+) -> io::Result<ExitCode> {
+    let file = Source::Wrapper.path();
+    writeln!(
+        output,
+        "Expected Gradle Wrapper distribution version: {expected}"
+    )?;
+    let status = if let State::Distribution(Declaration::Declared(declared)) = state {
+        let (result, status) = if expected == declared {
+            ("matches", ExitCode::SUCCESS)
+        } else {
+            ("differs from", ExitCode::from(3))
+        };
+        writeln!(
+            output,
+            "Declared Gradle distribution version: {declared}\n\
+             Source: {file} {DISTRIBUTION_FIELD}\n\
+             Result: the declared version {result} the expected version.\n\
+             This check compares only the declared pin; it does not verify a Gradle installation or run the wrapper."
+        )?;
+        status
+    } else {
+        if matches!(state, State::Missing) {
+            writeln!(
+                output,
+                "{file} is missing; no {DISTRIBUTION_FIELD} declaration was read."
+            )?;
+        } else if let Some(note) = requirement_note(Source::Wrapper, state, false) {
+            writeln!(output, "{note}")?;
+        }
+        writeln!(output, "Result: no definitive comparison is possible.")?;
+        ExitCode::from(4)
+    };
+    output.flush()?;
+    Ok(status)
 }
 
 fn compare_daemon_version<'a>(
