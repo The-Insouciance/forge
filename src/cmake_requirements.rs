@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fmt;
 
 use crate::requirement_input::MAX_INPUT_BYTES;
@@ -28,6 +29,21 @@ pub(crate) struct Version {
 }
 
 impl Version {
+    pub(crate) fn parse_argument(text: &str) -> Option<Self> {
+        if text.len() > 43
+            || text
+                .split('.')
+                .any(|part| part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        Self::parse(text)
+    }
+
+    pub(crate) fn compare(&self, other: &Self) -> Ordering {
+        self.components.cmp(&other.components)
+    }
+
     fn parse(text: &str) -> Option<Self> {
         let mut components = [0; 4];
         let mut count = 0;
@@ -128,7 +144,7 @@ impl<'a> Prefix<'a> {
         };
         if policy_max
             .as_ref()
-            .is_some_and(|max| max.components < minimum.components)
+            .is_some_and(|max| max.compare(&minimum).is_lt())
         {
             return Err(Stop::Malformed);
         }
@@ -257,6 +273,53 @@ fn bracket_open(text: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supplied_versions_use_bounded_canonical_components() {
+        let max = "4294967295.4294967295.4294967295.4294967295";
+        assert_eq!(max.len(), 43);
+        for text in ["0.0", "3.20.0", "3.20.1.2", max] {
+            assert_eq!(Version::parse_argument(text).unwrap().to_string(), text);
+        }
+        assert!(Version::parse_argument(&format!("{max}0")).is_none());
+        for text in [
+            "",
+            "3",
+            "3.2.1.0.0",
+            "3..2",
+            "3.2.",
+            "03.2",
+            "3.02",
+            "+3.2",
+            "3.-2",
+            " 3.2",
+            "3.2\n",
+            "v3.2",
+            "3.2-rc1",
+            "3.2...4.0",
+            "3.4294967296",
+            "３.2",
+        ] {
+            assert!(Version::parse_argument(text).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn compares_numeric_components_without_using_the_display_count() {
+        for (left, right, expected) in [
+            ("3.9", "3.10", Ordering::Less),
+            ("3.20", "3.20.0", Ordering::Equal),
+            ("3.20.0", "3.20.0.0", Ordering::Equal),
+            ("3.20.1", "3.20.0.4294967295", Ordering::Greater),
+            ("3.20", "3.20.0.1", Ordering::Less),
+            ("3.4294967295", "4.0", Ordering::Less),
+        ] {
+            let left = Version::parse_argument(left).unwrap();
+            let right = Version::parse_argument(right).unwrap();
+            assert_eq!(left.compare(&right), expected);
+            assert_eq!(right.compare(&left), expected.reverse());
+        }
+    }
 
     fn versions(text: &str) -> (String, Option<String>) {
         let Declaration::Declared {

@@ -480,6 +480,12 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
         .output()
         .unwrap();
     assert_doctor_error(output, 2, INVALID_JAVA_VERSION);
+    let output = forge()
+        .args(["doctor", "--cmake-version"])
+        .arg(&name)
+        .output()
+        .unwrap();
+    assert_doctor_error(output, 2, INVALID_CMAKE_VERSION);
     let path = fixture.0.join(name);
     let rejects_name = |error: &io::Error| {
         #[cfg(target_os = "macos")]
@@ -518,6 +524,17 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
             );
             fs::write(path.join(DAEMON_PATH), DAEMON).unwrap();
             for separator in [None, Some("--")] {
+                assert_cmake_comparison(
+                    doctor_cmake("4.1.0")
+                        .args(separator)
+                        .arg(&path)
+                        .output()
+                        .unwrap(),
+                    "4.1.0",
+                    "3.20",
+                    Some("4.0"),
+                    0,
+                );
                 assert_gradle_comparison(
                     doctor_gradle("21")
                         .args(separator)
@@ -561,6 +578,19 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                 assert!(output.stderr.is_ascii());
             }
             for separator in [None, Some("--")] {
+                let cmake = doctor_cmake("4.1.0")
+                    .args(separator)
+                    .arg(&path)
+                    .output()
+                    .unwrap();
+                assert_eq!(cmake.status.code(), Some(1));
+                assert!(cmake.stdout.is_empty());
+                assert!(
+                    cmake
+                        .stderr
+                        .starts_with(b"forge doctor: cannot inspect directory: ")
+                );
+                assert!(cmake.stderr.is_ascii());
                 let gradle = doctor_gradle("21")
                     .args(separator)
                     .arg(&path)
@@ -799,12 +829,14 @@ fn doctor_help_and_usage_errors_do_not_echo_inputs() {
         assert!(help.contains("forge doctor --rustc-version-stdin -- DIRECTORY"));
         assert!(help.contains("forge doctor --gradle-daemon-jvm-version VERSION [DIRECTORY]"));
         assert!(help.contains("forge doctor --gradle-daemon-jvm-version VERSION -- DIRECTORY"));
+        assert!(help.contains("forge doctor --cmake-version VERSION [DIRECTORY]"));
+        assert!(help.contains("forge doctor --cmake-version VERSION -- DIRECTORY"));
     }
     for args in [&[][..], &["private-directory"], &["--private\nargument"]] {
         assert_doctor_error(
             forge().arg("doctor").args(args).output().unwrap(),
             2,
-            "expected --rustc-version VERSION, --rustc-version-stdin, or --gradle-daemon-jvm-version VERSION; see forge doctor --help",
+            "expected --rustc-version VERSION, --rustc-version-stdin, --gradle-daemon-jvm-version VERSION, or --cmake-version VERSION; see forge doctor --help",
         );
     }
     assert_doctor_error(
@@ -1073,6 +1105,7 @@ fn doctor_stdin_rejects_bad_input_without_echoing_it_or_opening_the_project() {
 fn doctor_validates_arguments_and_only_reads_stdin_for_the_stdin_mode() {
     let fixture = Fixture::new();
     fixture.write("Cargo.toml", RUST_MANIFEST);
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
     fs::create_dir(fixture.0.join("gradle")).unwrap();
     fixture.write(DAEMON_PATH, DAEMON);
     fixture.write("input", b"private input that must not be read");
@@ -1166,6 +1199,29 @@ fn doctor_validates_arguments_and_only_reads_stdin_for_the_stdin_mode() {
         run(&["doctor", "--gradle-daemon-jvm-version", "21"]),
         "21",
         "21",
+        0,
+    );
+    let cmake = ["--cmake-version", "4.1.0"];
+    for other in [
+        &cmake[..],
+        &["--rustc-version", "1.85.0"],
+        &["--rustc-version-stdin"],
+        &["--gradle-daemon-jvm-version", "21"],
+    ] {
+        for (first, second) in [(&cmake[..], other), (other, &cmake[..])] {
+            let args = [&["doctor"][..], first, second].concat();
+            assert_doctor_error(
+                run(&args),
+                2,
+                "unsupported arguments; see forge doctor --help",
+            );
+        }
+    }
+    assert_cmake_comparison(
+        run(&["doctor", "--cmake-version", "4.1.0"]),
+        "4.1.0",
+        "3.20",
+        Some("4.0"),
         0,
     );
 }
@@ -2248,6 +2304,21 @@ fn requirements_reject_nested_windows_junctions() {
         1,
         &format!("cannot read {DAEMON_PATH}: Windows reparse point"),
     );
+
+    let junction = Command::new("cmd")
+        .args(["/D", "/C", "mklink", "/J", CMAKE_PATH, "outside"])
+        .current_dir(&fixture.0)
+        .output()
+        .unwrap();
+    assert!(
+        junction.status.success(),
+        "could not create the CMake junction fixture"
+    );
+    assert_doctor_error(
+        doctor_cmake("3.20").arg(&fixture.0).output().unwrap(),
+        1,
+        "cannot read CMakeLists.txt: Windows reparse point",
+    );
 }
 
 #[cfg(windows)]
@@ -2410,19 +2481,30 @@ fn requirements_preserve_root_aliases_but_reject_special_and_denied_cmake_files(
         command.arg("requirements").arg(&alias);
         bounded_output(command)
     };
+    let run_doctor = || {
+        let mut command = doctor_cmake("4.1.0");
+        command.arg(&alias);
+        bounded_output(command)
+    };
+    let assert_rejected = |reason| {
+        let message = format!("cannot read CMakeLists.txt: {reason}");
+        assert_requirement_error(run(), &message);
+        assert_doctor_error(run_doctor(), 1, &message);
+    };
     fixture.write(CMAKE_PATH, CMAKE_PROJECT);
     assert_requirement_report(run(), &format!("Declared requirements:\n{DECLARED_CMAKE}"));
+    assert_cmake_comparison(run_doctor(), "4.1.0", "3.20", Some("4.0"), 0);
 
     let path = fixture.0.join(CMAKE_PATH);
     fs::rename(&path, fixture.0.join("outside.cmake")).unwrap();
     for target in ["outside.cmake", "missing.cmake"] {
         symlink(target, &path).unwrap();
-        assert_requirement_error(run(), "cannot read CMakeLists.txt: symbolic link");
+        assert_rejected("symbolic link");
         fs::remove_file(&path).unwrap();
     }
 
     let socket = UnixListener::bind(&path).unwrap();
-    assert_requirement_error(run(), "cannot read CMakeLists.txt: unsupported file type");
+    assert_rejected("unsupported file type");
     drop(socket);
     fs::remove_file(&path).unwrap();
     assert!(
@@ -2432,12 +2514,257 @@ fn requirements_preserve_root_aliases_but_reject_special_and_denied_cmake_files(
             .unwrap()
             .success()
     );
-    assert_requirement_error(run(), "cannot read CMakeLists.txt: unsupported file type");
+    assert_rejected("unsupported file type");
     fs::remove_file(&path).unwrap();
 
     fixture.write(CMAKE_PATH, CMAKE_PROJECT);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::File::open(&path).is_err() {
-        assert_requirement_error(run(), "cannot read CMakeLists.txt: permission denied");
+        assert_rejected("permission denied");
     }
+}
+
+const INVALID_CMAKE_VERSION: &str =
+    "--cmake-version requires a numeric MAJOR.MINOR[.PATCH[.TWEAK]]; see forge doctor --help";
+
+fn doctor_cmake(version: &str) -> Command {
+    let mut command = forge();
+    command.args(["doctor", "--cmake-version", version]);
+    command
+}
+
+fn assert_cmake_comparison(
+    output: Output,
+    supplied: &str,
+    minimum: &str,
+    policy: Option<&str>,
+    code: i32,
+) {
+    assert_eq!(output.status.code(), Some(code));
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    let policy = policy.map_or(String::new(), |version| {
+        format!("Declared policy compatibility version: {version}\n")
+    });
+    let result = if code == 0 { "meets" } else { "falls below" };
+    assert_eq!(
+        output.stdout,
+        format!(
+            "User-provided CMake version: {supplied}\n\
+             Declared CMake minimum: {minimum}\n\
+             Source: CMakeLists.txt cmake_minimum_required(VERSION)\n\
+             {policy}Result: the supplied version {result} the declared minimum.\n\
+             This check does not verify installed CMake, effective policies, or buildability.\n"
+        )
+        .as_bytes()
+    );
+}
+
+#[test]
+fn doctor_cmake_compares_only_the_minimum_and_reads_only_cmake_lists() {
+    let fixture = gradle_fixture();
+    fixture.write("Cargo.toml", b"[private");
+    fixture.write(WRAPPER_PATH, b"unrelated=\\uZZZZ");
+    fixture.write(DAEMON_PATH, b"toolchainVersion=private");
+    fs::create_dir(fixture.0.join("nested")).unwrap();
+    for file in [
+        "private.cmake",
+        "nested/CMakeLists.txt",
+        "CMakeCache.txt",
+        "CMakePresets.json",
+    ] {
+        fixture.write(file, b"\0 invalid if read as CMake");
+    }
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
+    let run = |version| doctor_cmake(version).arg(&fixture.0).output().unwrap();
+    for (supplied, code) in [
+        ("3.19.99", 3),
+        ("3.20", 0),
+        ("3.20.0", 0),
+        ("3.20.0.0", 0),
+        ("4.0", 0),
+        ("4.1.0", 0),
+    ] {
+        assert_cmake_comparison(run(supplied), supplied, "3.20", Some("4.0"), code);
+    }
+    let max = "4294967295.4294967295.4294967295.4294967295";
+    for (declared, displayed, supplied, code) in [
+        ("03.010", "3.10", "3.9", 3),
+        ("3.20.1", "3.20.1", "3.20.0.4294967295", 3),
+        ("3.20.0.1", "3.20.0.1", "3.20", 3),
+        ("3.20.0.1", "3.20.0.1", "3.20.0.2", 0),
+        ("3.20.0.0", "3.20.0.0", "3.20", 0),
+        (max, max, max, 0),
+    ] {
+        fixture.write(
+            CMAKE_PATH,
+            format!("cmake_minimum_required(VERSION {declared})").as_bytes(),
+        );
+        assert_cmake_comparison(run(supplied), supplied, displayed, None, code);
+    }
+}
+
+#[test]
+fn doctor_cmake_validates_versions_and_directory_arguments_before_observation() {
+    let fixture = Fixture::new();
+    let missing = fixture.0.join("private-missing-root");
+    assert_doctor_error(
+        forge()
+            .args(["doctor", "--cmake-version"])
+            .output()
+            .unwrap(),
+        2,
+        INVALID_CMAKE_VERSION,
+    );
+    for version in [
+        "",
+        "3",
+        "3.2.1.0.0",
+        "3..2",
+        "3.2.",
+        "03.2",
+        "3.02",
+        "+3.2",
+        "3.-2",
+        " 3.2",
+        "3.2\t",
+        "v3.2",
+        "3.2-private\nversion",
+        "3.2+private",
+        "3.2...4.0",
+        "3.4294967296",
+        "３.2",
+        "4294967295.4294967295.4294967295.42949672950",
+    ] {
+        assert_doctor_error(
+            doctor_cmake(version).arg(&missing).output().unwrap(),
+            2,
+            INVALID_CMAKE_VERSION,
+        );
+    }
+    for args in [
+        &["--"][..],
+        &["-projet-é"],
+        &[""],
+        &["--", ""],
+        &["private", "extra"],
+        &["--", "private", "extra"],
+    ] {
+        assert_doctor_error(
+            doctor_cmake("3.20").args(args).output().unwrap(),
+            2,
+            "unsupported arguments; see forge doctor --help",
+        );
+    }
+    assert_doctor_error(
+        doctor_cmake("3.20").arg(missing).output().unwrap(),
+        1,
+        "cannot inspect directory: not found",
+    );
+}
+
+#[test]
+fn doctor_cmake_accepts_directory_forms_and_explains_unknown_results() {
+    let fixture = Fixture::new();
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
+    let path = fixture.0.join("-projet-é");
+    fs::create_dir(&path).unwrap();
+    let run = || doctor_cmake("4.1.0").current_dir(&path).output().unwrap();
+    for (contents, note) in [
+        (
+            None,
+            "CMakeLists.txt is missing; no cmake_minimum_required(VERSION) declaration was read.",
+        ),
+        (Some("# no command"), "No declaration in CMakeLists.txt."),
+        (
+            Some(
+                "cmake_minimum_required(VERSION ${PRIVATE})\ncmake_minimum_required(VERSION 3.20)",
+            ),
+            UNSUPPORTED_CMAKE,
+        ),
+        (
+            Some("project(Private)\ncmake_minimum_required(VERSION 3.20)"),
+            UNSUPPORTED_CMAKE,
+        ),
+    ] {
+        if let Some(contents) = contents {
+            fs::write(path.join(CMAKE_PATH), contents).unwrap();
+        }
+        let output = run();
+        assert_eq!(output.status.code(), Some(4));
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            output.stdout,
+            format!("User-provided CMake version: 4.1.0\n{note}\nResult: no definitive comparison is possible.\n").as_bytes(),
+        );
+    }
+    fs::write(path.join(CMAKE_PATH), CMAKE_PROJECT).unwrap();
+    for output in [
+        run(),
+        doctor_cmake("4.1.0").arg(&path).output().unwrap(),
+        doctor_cmake("4.1.0")
+            .args(["--", "-projet-é"])
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap(),
+    ] {
+        assert_cmake_comparison(output, "4.1.0", "3.20", Some("4.0"), 0);
+    }
+}
+
+#[test]
+fn doctor_cmake_reports_redacted_input_and_resource_failures() {
+    let fixture = Fixture::new();
+    let run = || doctor_cmake("4.1.0").arg(&fixture.0).output().unwrap();
+    for (contents, reason) in [
+        (
+            &b"cmake_minimum_required(VERSION 4.0...3.20)"[..],
+            "malformed leading CMake declaration",
+        ),
+        (
+            b"cmake_minimum_required(VERSION 3.20-private)",
+            "malformed leading CMake declaration",
+        ),
+        (
+            b"cmake_minimum_required(VERSION 3.20)\n\0private",
+            "expected UTF-8 text without NUL bytes",
+        ),
+    ] {
+        fixture.write(CMAKE_PATH, contents);
+        assert_doctor_error(run(), 1, &format!("{CMAKE_PATH}: {reason}"));
+    }
+    let mut contents = CMAKE_PROJECT.to_vec();
+    contents.resize(1024 * 1024, b' ');
+    fixture.write(CMAKE_PATH, &contents);
+    assert_cmake_comparison(run(), "4.1.0", "3.20", Some("4.0"), 0);
+    contents.push(b' ');
+    fixture.write(CMAKE_PATH, &contents);
+    assert_doctor_error(run(), 1, "CMakeLists.txt: file exceeds 1 MiB");
+
+    let path = fixture.0.join(CMAKE_PATH);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(path).unwrap();
+    assert_doctor_error(run(), 1, "cannot read CMakeLists.txt: directory");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_cmake_output_failure_overrides_normal_outcomes() {
+    use std::net::Shutdown;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let fixture = Fixture::new();
+    let run = |version| {
+        let (_reader, writer) = UnixStream::pair().unwrap();
+        writer.shutdown(Shutdown::Write).unwrap();
+        doctor_cmake(version)
+            .arg(&fixture.0)
+            .stdout(OwnedFd::from(writer))
+            .output()
+            .unwrap()
+    };
+    assert_doctor_error(run("3.20"), 1, "cannot write report");
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
+    assert_doctor_error(run("3.20"), 1, "cannot write report");
+    assert_doctor_error(run("3.19.99"), 1, "cannot write report");
 }

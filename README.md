@@ -1,6 +1,6 @@
 # Forge
 
-Forge is a cross-platform command-line tool for development environment diagnostics. `forge inspect` identifies candidate ecosystems using only marker metadata. `forge requirements` reports explicit Rust, Gradle distribution, Gradle daemon JVM, and CMake declarations from fixed configuration files. `forge doctor` compares a Rust compiler version you supply with the project's declared Rust minimum, or a Java language version with its declared Gradle daemon JVM language version. None of these commands checks installed tools.
+Forge is a cross-platform command-line tool for development environment diagnostics. `forge inspect` identifies candidate ecosystems using only marker metadata. `forge requirements` reports explicit Rust, Gradle distribution, Gradle daemon JVM, and CMake declarations from fixed configuration files. `forge doctor` compares a supplied Rust or CMake version with the project's declared minimum, or a Java language version with its declared Gradle daemon JVM language version. None of these commands checks installed tools.
 
 `forge inspect` checks the current directory. Use `forge inspect DIRECTORY` to check a different directory, `forge inspect -- DIRECTORY` for a path beginning with a hyphen, or `forge inspect --help` for help.
 
@@ -76,6 +76,23 @@ This check compares only the declared field, not installed Java or other daemon 
 ```
 
 This exits with status 3 because 17 is an exact version declaration, not a minimum. The [Gradle daemon JVM diagnostic](docs/specification.md#gradle-daemon-jvm-version-diagnostic) reads only that properties file and never reads stdin.
+
+For a project whose `CMakeLists.txt` starts with `cmake_minimum_required(VERSION 3.20...4.0)`, run:
+
+```sh
+cargo run --locked -- doctor --cmake-version 4.1.0 /path/to/project
+```
+
+```text
+User-provided CMake version: 4.1.0
+Declared CMake minimum: 3.20
+Source: CMakeLists.txt cmake_minimum_required(VERSION)
+Declared policy compatibility version: 4.0
+Result: the supplied version meets the declared minimum.
+This check does not verify installed CMake, effective policies, or buildability.
+```
+
+This exits with status 0 because `4.1.0` is above `3.20`. The `4.0` endpoint is policy compatibility information, not a ceiling. The [CMake diagnostic](docs/specification.md#cmake-version-diagnostic) accepts two to four numeric components without leading zeros and reads only the selected `CMakeLists.txt`, never stdin.
 
 The executable is named `forge`, the same as [Foundry's CLI](https://www.getfoundry.sh/introduction/installation). `cargo run` uses the binary from this checkout rather than a `forge` on your `PATH`.
 
