@@ -40,10 +40,19 @@ const SOURCES: [Source; 4] = [
 
 pub(crate) fn observe(path: &Path) -> Result<[Observation; SOURCES.len()], ErrorKind> {
     let root = Root::open(&resolve_root(path)?)?;
-    Ok(SOURCES.map(|source| Observation {
+    Ok(SOURCES.map(|source| observe_source(&root, source)))
+}
+
+pub(crate) fn observe_cargo(path: &Path) -> Result<Observation, ErrorKind> {
+    let root = Root::open(&resolve_root(path)?)?;
+    Ok(observe_source(&root, Source::Cargo))
+}
+
+fn observe_source(root: &Root, source: Source) -> Observation {
+    Observation {
         source,
-        outcome: read(&root, source),
-    }))
+        outcome: read(root, source),
+    }
 }
 
 fn read(root: &Root, source: Source) -> Result<State, Failure> {

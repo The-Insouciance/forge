@@ -1,6 +1,6 @@
 # Forge specification
 
-Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, and interpretation of explicit Rust, Gradle, and CMake declarations. It does not inspect the installed environment or evaluate whether requirements are met.
+Forge will diagnose whether a local development environment meets a project's requirements. The current CLI implements help, version, bounded project discovery, interpretation of explicit Rust, Gradle, and CMake declarations, and comparison of a user-provided Rust compiler version against a declared minimum. It does not inspect the installed environment.
 
 ## Project discovery
 
@@ -85,12 +85,30 @@ Empty and comment-only inputs have no declaration. A different leading command, 
 
 Forge never runs CMake or follows `include()` or `add_subdirectory()`. It does not read modules, caches, presets, toolchain files, or nested projects. It does not interpret `CMAKE_C_STANDARD`, [`CMAKE_CXX_STANDARD`](https://cmake.org/cmake/help/latest/variable/CMAKE_CXX_STANDARD.html), [`CXX_STANDARD_REQUIRED`](https://cmake.org/cmake/help/latest/prop_tgt/CXX_STANDARD_REQUIRED.html), compile features, compiler variables, or generators. Neither these settings nor `project(... LANGUAGES C CXX)` establish a compiler version in the report. Compiler availability and capability checks are outside this feature.
 
+## Rust version diagnostic
+
+`forge doctor --rustc-version VERSION [DIRECTORY]` compares the version you supply with the minimum declared in the selected root's `Cargo.toml`. The version is required. As with `requirements`, the directory defaults to the current directory and paths are OS-native; use `forge doctor --rustc-version VERSION -- DIRECTORY` for a path beginning with a hyphen. `forge doctor -h` and `forge doctor --help` print usage.
+
+`VERSION` must have exactly three dot-separated ASCII decimal components with no leading zeroes except zero itself. Each component must fit in an unsigned 64-bit integer, and the entire argument is limited to 62 bytes. Prefixes, signs, whitespace, prerelease and build suffixes, non-Unicode values, duplicate options, and extra arguments are usage errors. Rejected values are not echoed.
+
+The diagnostic uses the same bounded reader and [Cargo interpretation](#rust-requirements) as `requirements`, including normalization of omitted manifest components to zero. It reads only `Cargo.toml`, not Gradle or CMake inputs. It compares the components numerically in major, minor, patch order. The report identifies the declared minimum, its file and field, and the user-provided version. Forge does not detect or verify a compiler, and meeting the minimum does not establish buildability or full project compatibility.
+
+If the manifest is missing, has no declared minimum, is a virtual workspace, inherits the minimum, uses unsupported syntax, or was skipped, the report explains why no comparison could be made. Invalid or inaccessible data and resource failures are errors, not unknown results. Normal results go to stdout; errors go to stderr without raw input or user paths. Output failure takes precedence over a normal result.
+
+| Exit status | Meaning |
+| --- | --- |
+| `0` | The supplied version meets the declared Rust minimum. |
+| `1` | Input, parsing, resource, filesystem, or output failure. |
+| `2` | Invalid command-line usage. |
+| `3` | The supplied version is below the declared Rust minimum. |
+| `4` | No definitive comparison is possible without an input failure. |
+
 ## Diagnostic boundaries
 
 - Diagnostics must be read-only and work without mandatory accounts, telemetry, or network access. Package installation and environment mutation are outside the MVP.
 - Repository contents, including the future `forge.toml` project configuration, are untrusted data. Forge must not automatically execute repository scripts or build configurations.
 - Diagnostics must distinguish declared requirements from inferred ones. Ambiguous, unavailable, or unverified data must be reported as such, not turned into a definite requirement or conclusion.
-- Human-readable and machine-readable diagnostic output are planned. Remediation planning and execution are future capabilities, each requiring separate review. A GUI is outside the initial scope.
+- Diagnostic output is currently human-readable. Machine-readable output, remediation planning, and remediation execution are future capabilities. Remediation planning and execution each require separate review. A GUI is outside the initial scope.
 
 ## Distribution goals
 
