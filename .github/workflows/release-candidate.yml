@@ -1,0 +1,86 @@
+name: Release candidate
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  candidate:
+    name: Candidate / ${{ matrix.platform }}
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux x64
+            image: ubuntu-24.04
+            arch: X64
+            target: x86_64-unknown-linux-gnu
+          - platform: Linux ARM64
+            image: ubuntu-24.04-arm
+            arch: ARM64
+            target: aarch64-unknown-linux-gnu
+          - platform: macOS x64
+            image: macos-15-intel
+            arch: X64
+            target: x86_64-apple-darwin
+          - platform: macOS ARM64
+            image: macos-15
+            arch: ARM64
+            target: aarch64-apple-darwin
+          - platform: Windows x64
+            image: windows-2025
+            arch: X64
+            target: x86_64-pc-windows-msvc
+          - platform: Windows ARM64
+            image: windows-11-arm
+            arch: ARM64
+            target: aarch64-pc-windows-msvc
+    env:
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      RUST_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify runner architecture
+        run: |
+          printf 'Runner architecture: %s (expected %s)\n' "$RUNNER_ARCH" "$EXPECTED_ARCH"
+          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Build, package and verify native candidate
+        id: candidate
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -B scripts/package_release.py
+          else
+            python3 -B scripts/package_release.py
+          fi
+      - name: Upload verified archive and checksum
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: insouciance-forge-${{ matrix.target }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ steps.candidate.outputs.archive }}
+            ${{ steps.candidate.outputs.checksum }}
+          if-no-files-found: error
+          compression-level: 0
+      - name: Record target result
+        if: always()
+        env:
+          VERIFICATION: ${{ steps.candidate.outcome }}
+          UPLOAD: ${{ steps.upload.outcome }}
+        run: |
+          printf '### %s\n\nSource: `%s`\n\nArchive verification: **%s**\n\nArtifact upload: **%s**\n' \
+            "$RUST_TARGET" "$GITHUB_SHA" "$VERIFICATION" "$UPLOAD" >> "$GITHUB_STEP_SUMMARY"
