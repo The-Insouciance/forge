@@ -1,5 +1,6 @@
 mod cargo_requirements;
 mod cmake_requirements;
+mod cmake_stdin;
 mod compiler_stdin;
 mod discovery;
 mod filesystem;
@@ -7,6 +8,7 @@ mod gradle_requirements;
 mod properties;
 mod requirement_input;
 mod requirement_observations;
+mod version_stdin;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -19,7 +21,7 @@ use cargo_requirements::{InterpretationError, RUST_VERSION_SOURCE, Requirement, 
 use cmake_requirements::{
     Declaration as CMakeDeclaration, Error as CMakeError, MINIMUM_FIELD, Version as CMakeVersion,
 };
-use compiler_stdin::{CompilerVersion, InputError};
+use compiler_stdin::CompilerVersion;
 use discovery::{Ecosystem, EcosystemObservation, Observation};
 use filesystem::SkipReason;
 use gradle_requirements::{
@@ -28,6 +30,7 @@ use gradle_requirements::{
 use properties::ParseError;
 use requirement_input::{ReadError, Source};
 use requirement_observations::{Failure, Observation as RequirementObservation, State};
+use version_stdin::InputError;
 
 const HELP: &str = "\
 Forge — development environment diagnostics
@@ -40,6 +43,7 @@ Usage: forge [OPTION]
        forge doctor --gradle-distribution-version VERSION [DIRECTORY]
        forge doctor --gradle-daemon-jvm-version VERSION [DIRECTORY]
        forge doctor --cmake-version VERSION [DIRECTORY]
+       forge doctor --cmake-version-stdin [DIRECTORY]
 
 Commands:
   inspect        Identify candidate project ecosystems
@@ -81,6 +85,8 @@ Usage: forge doctor --rustc-version VERSION [DIRECTORY]
        forge doctor --gradle-daemon-jvm-version VERSION -- DIRECTORY
        forge doctor --cmake-version VERSION [DIRECTORY]
        forge doctor --cmake-version VERSION -- DIRECTORY
+       forge doctor --cmake-version-stdin [DIRECTORY]
+       forge doctor --cmake-version-stdin -- DIRECTORY
 
 Compare a supplied Rust or CMake version with the declared minimum in Cargo.toml
 or CMakeLists.txt. Check for an exact match against an expected Gradle Wrapper
@@ -95,10 +101,12 @@ Options:
   --gradle-daemon-jvm-version VERSION    ASCII decimal 1..=2147483647, no leading zeros
   --cmake-version VERSION                2–4 dot-separated ASCII decimal components
                                          (0..=4294967295 each, no leading zeros, up to 43 bytes)
+  --cmake-version-stdin                  Read one plain release-form cmake --version banner from stdin
   -h, --help                             Print help
 
 Choose exactly one version source. For stdin, pipe or redirect a record (up to
-140 bytes); Forge reads through EOF unless the input exceeds the limit.
+140 bytes for Rust or 256 bytes for CMake). Forge reads through EOF unless the
+input exceeds the limit; a stalled pipe can block.
 ";
 const VERSION: &str = concat!("forge ", env!("CARGO_PKG_VERSION"), "\n");
 
@@ -181,7 +189,7 @@ fn usage_error(command: &str, message: &str) -> ExitCode {
 }
 
 fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
-    let argument_version = match arguments.next().as_deref() {
+    let source = match arguments.next().as_deref() {
         Some(flag) if flag == "-h" || flag == "--help" => {
             if arguments.next().is_some() {
                 return usage_error("doctor", "unsupported arguments");
@@ -204,9 +212,9 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
                     "--rustc-version requires a stable MAJOR.MINOR.PATCH",
                 );
             };
-            Some(SuppliedVersion::RustArgument(version))
+            VersionSource::Argument(SuppliedVersion::RustArgument(version))
         }
-        Some(flag) if flag == "--rustc-version-stdin" => None,
+        Some(flag) if flag == "--rustc-version-stdin" => VersionSource::Stdin(StdinVersion::Rust),
         Some(flag) if flag == "--gradle-distribution-version" => {
             let version = arguments.next();
             let Some(version) = version
@@ -219,7 +227,7 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
                     "--gradle-distribution-version requires a bare stable MAJOR.MINOR[.PATCH] (MAJOR.MINOR.PATCH from Gradle 9 onward)",
                 );
             };
-            Some(SuppliedVersion::GradleDistribution(version))
+            VersionSource::Argument(SuppliedVersion::GradleDistribution(version))
         }
         Some(flag) if flag == "--gradle-daemon-jvm-version" => {
             let version = arguments.next();
@@ -233,7 +241,7 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
                     "--gradle-daemon-jvm-version requires a bare decimal Java language version in 1..=2147483647",
                 );
             };
-            Some(SuppliedVersion::GradleArgument(version))
+            VersionSource::Argument(SuppliedVersion::GradleArgument(version))
         }
         Some(flag) if flag == "--cmake-version" => {
             let version = arguments.next();
@@ -247,47 +255,80 @@ fn doctor_arguments(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
                     "--cmake-version requires a numeric MAJOR.MINOR[.PATCH[.TWEAK]]",
                 );
             };
-            Some(SuppliedVersion::CMakeArgument(version))
+            VersionSource::Argument(SuppliedVersion::CMakeArgument(version))
         }
+        Some(flag) if flag == "--cmake-version-stdin" => VersionSource::Stdin(StdinVersion::CMake),
         _ => {
             return usage_error(
                 "doctor",
-                "expected --rustc-version VERSION, --rustc-version-stdin, --gradle-distribution-version VERSION, --gradle-daemon-jvm-version VERSION, or --cmake-version VERSION",
+                "expected --rustc-version VERSION, --rustc-version-stdin, --gradle-distribution-version VERSION, --gradle-daemon-jvm-version VERSION, --cmake-version VERSION, or --cmake-version-stdin",
             );
         }
     };
     let Some(root) = directory_argument(arguments.next(), arguments) else {
         return usage_error("doctor", "unsupported arguments");
     };
-    let supplied = match argument_version {
-        Some(version) => version,
-        None => {
-            let stdin = io::stdin();
-            if stdin.is_terminal() {
-                return usage_error(
-                    "doctor",
-                    "--rustc-version-stdin requires a pipe or redirected input, not a terminal",
-                );
-            }
-            match compiler_stdin::read_stdin(&stdin) {
-                Ok(version) => SuppliedVersion::RustStdin(version),
-                Err(error) => {
-                    let message = match error {
-                        InputError::Unreadable => "cannot read Rust compiler version from stdin",
-                        InputError::Oversized => {
-                            "Rust compiler version record from stdin exceeds 140 bytes"
-                        }
-                        InputError::Malformed => {
-                            "malformed Rust compiler version record from stdin"
-                        }
-                    };
-                    let _ = write_command_error("doctor", format_args!("{message}"));
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
+    let supplied = match source {
+        VersionSource::Argument(version) => version,
+        VersionSource::Stdin(kind) => match read_doctor_stdin(kind) {
+            Ok(version) => version,
+            Err(status) => return status,
+        },
     };
     doctor_command(&root, &supplied)
+}
+
+enum VersionSource {
+    Argument(SuppliedVersion),
+    Stdin(StdinVersion),
+}
+
+enum StdinVersion {
+    Rust,
+    CMake,
+}
+
+fn read_doctor_stdin(kind: StdinVersion) -> Result<SuppliedVersion, ExitCode> {
+    let stdin = io::stdin();
+    if stdin.is_terminal() {
+        let message = match kind {
+            StdinVersion::Rust => {
+                "--rustc-version-stdin requires a pipe or redirected input, not a terminal"
+            }
+            StdinVersion::CMake => {
+                "--cmake-version-stdin requires a pipe or redirected input, not a terminal"
+            }
+        };
+        return Err(usage_error("doctor", message));
+    }
+    let (version, label, limit) = match kind {
+        StdinVersion::Rust => (
+            compiler_stdin::read_stdin(&stdin).map(SuppliedVersion::RustStdin),
+            "Rust compiler version",
+            compiler_stdin::MAX_BYTES,
+        ),
+        StdinVersion::CMake => (
+            cmake_stdin::read_stdin(&stdin).map(SuppliedVersion::CMakeStdin),
+            "CMake version",
+            cmake_stdin::MAX_BYTES,
+        ),
+    };
+    version.map_err(|error| {
+        let _ = match error {
+            InputError::Unreadable => {
+                write_command_error("doctor", format_args!("cannot read {label} from stdin"))
+            }
+            InputError::Oversized => write_command_error(
+                "doctor",
+                format_args!("{label} record from stdin exceeds {limit} bytes"),
+            ),
+            InputError::Malformed => write_command_error(
+                "doctor",
+                format_args!("malformed {label} record from stdin"),
+            ),
+        };
+        ExitCode::FAILURE
+    })
 }
 
 enum SuppliedVersion {
@@ -296,6 +337,7 @@ enum SuppliedVersion {
     GradleDistribution(GradleVersion),
     GradleArgument(JavaLanguageVersion),
     CMakeArgument(CMakeVersion),
+    CMakeStdin(CMakeVersion),
 }
 
 fn doctor_command(root: &Path, supplied: &SuppliedVersion) -> ExitCode {
@@ -303,7 +345,7 @@ fn doctor_command(root: &Path, supplied: &SuppliedVersion) -> ExitCode {
         SuppliedVersion::RustArgument(_) | SuppliedVersion::RustStdin(_) => Source::Cargo,
         SuppliedVersion::GradleDistribution(_) => Source::Wrapper,
         SuppliedVersion::GradleArgument(_) => Source::Daemon,
-        SuppliedVersion::CMakeArgument(_) => Source::CMake,
+        SuppliedVersion::CMakeArgument(_) | SuppliedVersion::CMakeStdin(_) => Source::CMake,
     };
     let observation = match requirement_observations::observe_one(root, source) {
         Ok(observation) => observation,
@@ -360,6 +402,11 @@ fn write_doctor_output(
             return write_gradle_doctor_output(output, version, state);
         }
         SuppliedVersion::CMakeArgument(version) => {
+            writeln!(output, "User-provided CMake version: {version}")?;
+            return write_cmake_doctor_output(output, version, state);
+        }
+        SuppliedVersion::CMakeStdin(version) => {
+            writeln!(output, "CMake version supplied via stdin: {version}")?;
             return write_cmake_doctor_output(output, version, state);
         }
     };
@@ -486,7 +533,6 @@ fn write_cmake_doctor_output(
     state: &State,
 ) -> io::Result<ExitCode> {
     let file = Source::CMake.path();
-    writeln!(output, "User-provided CMake version: {supplied}")?;
     let status = if let State::CMake(CMakeDeclaration::Declared {
         minimum,
         policy_max,

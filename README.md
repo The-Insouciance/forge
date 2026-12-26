@@ -100,7 +100,16 @@ Result: the supplied version meets the declared minimum.
 This check does not verify installed CMake, effective policies, or buildability.
 ```
 
-This exits with status 0 because `4.1.0` is above `3.20`. The `4.0` endpoint is policy compatibility information, not a ceiling. The [CMake diagnostic](docs/specification.md#cmake-version-diagnostic) accepts two to four numeric components without leading zeros and reads only the selected `CMakeLists.txt`, never stdin.
+This exits with status 0 because `4.1.0` is above `3.20`. The `4.0` endpoint is policy compatibility information, not a ceiling. The explicit option accepts two to four numeric components without leading zeros and does not read stdin.
+
+To compare a plain CMake version banner instead, run a CMake executable you already trust by absolute path from a trusted directory:
+
+```sh
+(cd /path/to/trusted-directory && /path/to/trusted/bin/cmake --version) |
+  /path/to/trusted/forge doctor --cmake-version-stdin /path/to/project
+```
+
+You run CMake; Forge reads only the supplied text and the selected `CMakeLists.txt`. You can also redirect a saved banner. The stdin option accepts a three-component release version with or without the standard Kitware footer. Forge rejects terminal input and needs EOF to confirm the complete record, so a stalled pipe can block. A banner does not prove what is installed or whether its producer succeeded, and meeting the minimum does not verify the build. See the [CMake diagnostic specification](docs/specification.md#cmake-version-diagnostic) for the exact format and limits.
 
 The executable is named `forge`, the same as [Foundry's CLI](https://www.getfoundry.sh/introduction/installation). `cargo run` uses the binary from this checkout rather than a `forge` on your `PATH`.
 

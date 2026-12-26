@@ -153,19 +153,31 @@ A missing file or field, or a recognized but unsupported declaration, yields an 
 
 ## CMake version diagnostic
 
-`forge doctor --cmake-version VERSION [DIRECTORY]` compares a CMake version you supply with the declared minimum in the selected root's `CMakeLists.txt`. The directory defaults to the current directory and accepts OS-native paths. Use `forge doctor --cmake-version VERSION -- DIRECTORY` for a path beginning with a hyphen. Choose exactly one version source. Duplicate or mixed options, invalid versions, and extra arguments are rejected before opening the project or reading any stdin. This mode never reads stdin.
+`forge doctor --cmake-version VERSION [DIRECTORY]` and `forge doctor --cmake-version-stdin [DIRECTORY]` compare a CMake version you supply with the declared minimum in the selected root's `CMakeLists.txt`. The directory defaults to the current directory and accepts OS-native paths. Use `-- DIRECTORY` after the version option (and its value, if any) for a path beginning with a hyphen. Choose exactly one version source. Duplicate or mixed options, invalid version arguments, and extra arguments are rejected before opening the project or reading any stdin. Only the stdin option reads stdin.
 
 `VERSION` must have two to four dot-separated ASCII decimal components, each in `0..=4294967295`, with no leading zeros except zero itself and at most 43 bytes total. Empty components, signs, whitespace, prefixes, suffixes, ranges, overflow, and non-Unicode values are usage errors. This is a narrow numeric argument format, not a parser for all [CMake release and development version strings](https://cmake.org/cmake/help/latest/variable/CMAKE_VERSION.html). The argument rules do not change which declarations Forge accepts in project files.
 
-Forge uses the same handle-relative reader, 1 MiB size limit, and [leading declaration interpreter](#cmake-requirements) as `requirements` and reads no other file. It compares the four components in order, treating omitted ones as zero: `3.20`, `3.20.0`, and `3.20.0.0` compare equally. The report identifies the supplied version, the declared minimum, and its source file and field. It shows the declared policy compatibility version separately when present. For `3.20...4.0`, `4.1.0` meets the minimum because `3.20` is the only runtime threshold. Forge does not check whether CMake is installed, evaluate effective policies, or determine whether configuration or compilation will succeed.
+The [Kitware manual](https://cmake.org/cmake/help/v4.2/manual/cmake.1.html#cmdoption-cmake-version) describes the plain `cmake --version` banner; [upstream's banner writer](https://github.com/Kitware/CMake/blob/v4.2.0/Source/cmDocumentation.cxx#L76-L86) emits the version line, a blank line, and the Kitware footer. Forge also accepts the first line alone as a shorthand. The exact grammar is below; square brackets denote optional parts:
 
-A missing file, no declaration, or unsupported leading syntax yields an explanation without a definitive comparison. Forge does not look for another declaration after unsupported syntax. A malformed declaration (including a reversed range), invalid text, oversized or inaccessible file, or unsupported file type is a failure. Reports go to stdout, and errors go to stderr without rejected arguments, raw project text, or user paths. Output failure takes precedence over a normal result.
+```text
+record = "cmake version " MAJOR "." MINOR "." PATCH [EOL EOL footer] [EOL] EOF
+footer = "CMake suite maintained and supported by Kitware (kitware.com/cmake)."
+EOL    = LF or CRLF, at each line ending
+```
+
+All literals are exact ASCII. The three components use the same canonical unsigned decimal rules as the explicit argument, with the additional requirement that `PATCH` be less than `20000000`. This is Kitware's [modern release-form patch range](https://cmake.org/cmake/help/latest/variable/CMAKE_VERSION.html); Forge rejects release candidates, development dates, vendor suffixes, and historical four-component banners in stdin mode. Extra whitespace, unrelated footer text, repeated records, bare CR, NUL, invalid encoding, trailing data, verbose output, and JSON are input errors.
+
+Forge rejects terminal stdin and validates redirected input before opening the project. The entire record is limited to 256 bytes including line endings; Forge reads at most one extra byte to detect overflow, without read-ahead. It waits for EOF unless the input exceeds the limit, so a stalled pipe can block. The caller supplies text: a valid record does not prove what is installed or whether the producer succeeded.
+
+Forge uses the same handle-relative reader, 1 MiB size limit, and [leading declaration interpreter](#cmake-requirements) as `requirements` and opens no other project file. It compares the four components in order, treating omitted ones as zero: `3.20`, `3.20.0`, and `3.20.0.0` compare equally. The report identifies the supplied version (including when it comes from stdin), the declared minimum, and its source file and field. It shows the declared policy compatibility version separately when present. For `3.20...4.0`, `4.1.0` meets the minimum because `3.20` is the only runtime threshold. Forge does not search for or run CMake or any other tool, evaluate effective policies, or determine whether configuration or compilation will succeed.
+
+A missing file, no declaration, or unsupported leading syntax yields an explanation without a definitive comparison. Forge does not look for another declaration after unsupported syntax. A malformed declaration (including a reversed range), invalid text, oversized or inaccessible file, or unsupported file type is a failure. Reports go to stdout, and errors go to stderr without rejected arguments, raw stdin or project text, user paths, or system error text. Output failure takes precedence over a normal result.
 
 | Exit status | Meaning |
 | --- | --- |
 | `0` | The supplied version meets or exceeds the declared CMake minimum. |
-| `1` | Project input or output failure. |
-| `2` | Invalid command-line usage. |
+| `1` | Malformed, oversized or unreadable stdin, project input failure, or output failure. |
+| `2` | Invalid command-line usage or terminal stdin in stdin mode. |
 | `3` | The supplied version is below the declared CMake minimum. |
 | `4` | No supported CMake minimum can be established without an input failure. |
 
