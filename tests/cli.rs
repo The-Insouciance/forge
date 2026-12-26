@@ -3180,6 +3180,55 @@ fn doctor_cmake_accepts_directory_forms_and_explains_unknown_results() {
 }
 
 #[test]
+fn cmake_nested_arguments_are_unsupported_with_or_without_whitespace() {
+    let fixture = Fixture::new();
+    let run_explicit = || doctor_cmake("4.1.0").arg(&fixture.0).output().unwrap();
+    let run_stdin = || with_record(doctor_cmake_stdin().arg(&fixture.0), CMAKE_STDIN_VERSION);
+
+    fixture.write(
+        CMAKE_PATH,
+        br#"cmake_minimum_required(VERSION "3.20"FATAL_ERROR)"#,
+    );
+    let malformed = "CMakeLists.txt: malformed leading CMake declaration";
+    assert_requirement_error(fixture.requirements(), malformed);
+    assert_doctor_error(run_explicit(), 1, malformed);
+    assert_doctor_error(run_stdin(), 1, malformed);
+
+    for first in [
+        "cmake_minimum_required(VERSION (3.20))",
+        "cmake_minimum_required(VERSION(3.20))",
+    ] {
+        let contents = format!("{first}\ncmake_minimum_required(VERSION 3.20)\n");
+        fixture.write(CMAKE_PATH, contents.as_bytes());
+
+        let requirements = fixture.requirements();
+        let explicit = run_explicit();
+        let stdin = run_stdin();
+        assert_eq!(
+            [
+                requirements.status.code(),
+                explicit.status.code(),
+                stdin.status.code()
+            ],
+            [Some(0), Some(4), Some(4)],
+            "{first}",
+        );
+        assert_requirement_report(requirements, UNSUPPORTED_CMAKE);
+        for (output, label) in [
+            (explicit, "User-provided CMake version"),
+            (stdin, "CMake version supplied via stdin"),
+        ] {
+            assert!(output.stderr.is_empty());
+            assert_eq!(
+                output.stdout,
+                format!("{label}: 4.1.0\n{UNSUPPORTED_CMAKE}\nResult: no definitive comparison is possible.\n").as_bytes(),
+                "{first}",
+            );
+        }
+    }
+}
+
+#[test]
 fn doctor_cmake_reports_redacted_input_and_resource_failures() {
     let fixture = Fixture::new();
     let run = || doctor_cmake("4.1.0").arg(&fixture.0).output().unwrap();

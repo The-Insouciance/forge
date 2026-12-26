@@ -127,6 +127,9 @@ impl<'a> Prefix<'a> {
             if self.consume(")") {
                 break;
             }
+            if self.0.starts_with('(') {
+                return Err(Stop::Unsupported);
+            }
             if !separated {
                 return Err(Stop::Malformed);
             }
@@ -171,9 +174,6 @@ impl<'a> Prefix<'a> {
                 None => return Err(Stop::Malformed),
             }
         } else {
-            if self.0.starts_with('(') {
-                return Err(Stop::Unsupported);
-            }
             let end = self
                 .0
                 .find([' ', '\t', '\r', '\n', '(', ')', '#'])
@@ -421,6 +421,8 @@ mod tests {
             "cmake_minimum_required(VERSION $CACHE{MIN})",
             "cmake_minimum_required(VERSION $<IF:1,3.20,4.0>)",
             "cmake_minimum_required(VERSION $(MIN))",
+            "cmake_minimum_required(VERSION (3.20))\ncmake_minimum_required(VERSION 3.20)",
+            "cmake_minimum_required(VERSION(3.20))\ncmake_minimum_required(VERSION 3.20)",
             "cmake_minimum_required(${MINIMUM_ARGUMENTS})",
             "cmake_minimum_required(VERSION;3.20;FATAL_ERROR)",
             "cmake_minimum_required(VERSION [[3.20]])",
