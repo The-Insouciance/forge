@@ -3,7 +3,7 @@ use std::io::{self, Seek, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const NO_ECOSYSTEM: &str = "No supported ecosystem detected.\n";
@@ -594,6 +594,16 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                     with_record(doctor_stdin().args(separator).arg(&path), b"rustc 1.85.0\n");
                 assert!(output.status.success());
                 assert!(output.stderr.is_empty());
+                assert_cmake_report(
+                    with_record(
+                        doctor_cmake_stdin().args(separator).arg(&path),
+                        CMAKE_STDIN_VERSION,
+                    ),
+                    "CMake version supplied via stdin: 4.1.0",
+                    "3.20",
+                    Some("4.0"),
+                    0,
+                );
             }
         }
         Err(error) if rejects_name(&error) => {
@@ -631,6 +641,18 @@ fn accepts_a_non_unicode_inspection_path_where_supported() {
                     .arg(&path)
                     .output()
                     .unwrap();
+                assert_eq!(cmake.status.code(), Some(1));
+                assert!(cmake.stdout.is_empty());
+                assert!(
+                    cmake
+                        .stderr
+                        .starts_with(b"forge doctor: cannot inspect directory: ")
+                );
+                assert!(cmake.stderr.is_ascii());
+                let cmake = with_record(
+                    doctor_cmake_stdin().args(separator).arg(&path),
+                    CMAKE_STDIN_VERSION,
+                );
                 assert_eq!(cmake.status.code(), Some(1));
                 assert!(cmake.stdout.is_empty());
                 assert!(
@@ -772,7 +794,7 @@ fn with_record(command: &mut Command, record: &[u8]) -> Output {
         .unwrap();
     // Taking and dropping the writer here delivers EOF before waiting for the report.
     child.stdin.take().unwrap().write_all(record).unwrap();
-    child.wait_with_output().unwrap()
+    wait_bounded(child)
 }
 
 fn assert_doctor_error(output: Output, code: i32, message: &str) {
@@ -881,12 +903,14 @@ fn doctor_help_and_usage_errors_do_not_echo_inputs() {
         assert!(help.contains("forge doctor --gradle-daemon-jvm-version VERSION -- DIRECTORY"));
         assert!(help.contains("forge doctor --cmake-version VERSION [DIRECTORY]"));
         assert!(help.contains("forge doctor --cmake-version VERSION -- DIRECTORY"));
+        assert!(help.contains("forge doctor --cmake-version-stdin [DIRECTORY]"));
+        assert!(help.contains("forge doctor --cmake-version-stdin -- DIRECTORY"));
     }
     for args in [&[][..], &["private-directory"], &["--private\nargument"]] {
         assert_doctor_error(
             forge().arg("doctor").args(args).output().unwrap(),
             2,
-            "expected --rustc-version VERSION, --rustc-version-stdin, --gradle-distribution-version VERSION, --gradle-daemon-jvm-version VERSION, or --cmake-version VERSION; see forge doctor --help",
+            "expected --rustc-version VERSION, --rustc-version-stdin, --gradle-distribution-version VERSION, --gradle-daemon-jvm-version VERSION, --cmake-version VERSION, or --cmake-version-stdin; see forge doctor --help",
         );
     }
     assert_doctor_error(
@@ -1157,12 +1181,12 @@ fn doctor_validates_arguments_and_only_reads_stdin_for_the_stdin_mode() {
     fixture.write("input", b"private input that must not be read");
     let mut input = fs::File::open(fixture.0.join("input")).unwrap();
     let mut run = |args: &[&str]| {
-        let output = forge()
+        let mut command = forge();
+        command
             .args(args)
             .current_dir(&fixture.0)
-            .stdin(input.try_clone().unwrap())
-            .output()
-            .unwrap();
+            .stdin(input.try_clone().unwrap());
+        let output = bounded_output(command);
         assert_eq!(input.stream_position().unwrap(), 0, "{args:?}");
         output
     };
@@ -1298,6 +1322,41 @@ fn doctor_validates_arguments_and_only_reads_stdin_for_the_stdin_mode() {
         Some("4.0"),
         0,
     );
+    for other in [
+        &[CMAKE_STDIN_FLAG][..],
+        &cmake,
+        &["--rustc-version", "1.85.0"],
+        &["--rustc-version-stdin"],
+        &distribution,
+        &["--gradle-daemon-jvm-version", "21"],
+    ] {
+        for (first, second) in [
+            (&[CMAKE_STDIN_FLAG][..], other),
+            (other, &[CMAKE_STDIN_FLAG][..]),
+        ] {
+            let args = [&["doctor"][..], first, second].concat();
+            assert_doctor_error(
+                run(&args),
+                2,
+                "unsupported arguments; see forge doctor --help",
+            );
+        }
+    }
+    for invalid in [
+        &["--"][..],
+        &["--private"],
+        &[""],
+        &["--", ""],
+        &["private", "extra"],
+        &["--", "private", "extra"],
+    ] {
+        let args = [&["doctor", CMAKE_STDIN_FLAG][..], invalid].concat();
+        assert_doctor_error(
+            run(&args),
+            2,
+            "unsupported arguments; see forge doctor --help",
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -1497,16 +1556,18 @@ fn requirements_accept_root_aliases_but_skip_manifest_symlinks() {
     }
 }
 
-#[cfg(unix)]
 fn bounded_output(mut command: Command) -> Output {
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
-    let mut child = command
+    let child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    wait_bounded(child)
+}
+
+fn wait_bounded(mut child: Child) -> Output {
+    use std::time::{Duration, Instant};
+
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -1515,7 +1576,7 @@ fn bounded_output(mut command: Command) -> Output {
         if Instant::now() >= deadline {
             let _ = child.kill();
             child.wait().unwrap();
-            panic!("requirements blocked on a special-file fixture");
+            panic!("Forge did not exit within five seconds");
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -2909,6 +2970,8 @@ fn requirements_preserve_root_aliases_but_reject_special_and_denied_cmake_files(
 
 const INVALID_CMAKE_VERSION: &str =
     "--cmake-version requires a numeric MAJOR.MINOR[.PATCH[.TWEAK]]; see forge doctor --help";
+const CMAKE_STDIN_FLAG: &str = "--cmake-version-stdin";
+const CMAKE_STDIN_VERSION: &[u8] = b"cmake version 4.1.0";
 
 fn doctor_cmake(version: &str) -> Command {
     let mut command = forge();
@@ -2916,9 +2979,31 @@ fn doctor_cmake(version: &str) -> Command {
     command
 }
 
+fn doctor_cmake_stdin() -> Command {
+    let mut command = forge();
+    command.args(["doctor", CMAKE_STDIN_FLAG]);
+    command
+}
+
 fn assert_cmake_comparison(
     output: Output,
     supplied: &str,
+    minimum: &str,
+    policy: Option<&str>,
+    code: i32,
+) {
+    assert_cmake_report(
+        output,
+        &format!("User-provided CMake version: {supplied}"),
+        minimum,
+        policy,
+        code,
+    );
+}
+
+fn assert_cmake_report(
+    output: Output,
+    supplied_line: &str,
     minimum: &str,
     policy: Option<&str>,
     code: i32,
@@ -2932,7 +3017,7 @@ fn assert_cmake_comparison(
     assert_eq!(
         output.stdout,
         format!(
-            "User-provided CMake version: {supplied}\n\
+            "{supplied_line}\n\
              Declared CMake minimum: {minimum}\n\
              Source: CMakeLists.txt cmake_minimum_required(VERSION)\n\
              {policy}Result: the supplied version {result} the declared minimum.\n\
@@ -3145,4 +3230,175 @@ fn doctor_cmake_output_failure_overrides_normal_outcomes() {
     fixture.write(CMAKE_PATH, CMAKE_PROJECT);
     assert_doctor_error(run("3.20"), 1, "cannot write report");
     assert_doctor_error(run("3.19.99"), 1, "cannot write report");
+}
+
+#[test]
+fn doctor_cmake_stdin_compares_only_the_declared_minimum() {
+    let fixture = gradle_fixture();
+    fixture.write("Cargo.toml", b"[private");
+    fixture.write(WRAPPER_PATH, b"unrelated=\\uZZZZ");
+    fixture.write(DAEMON_PATH, b"toolchainVersion=private");
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
+    let dirname = "-projet-é";
+    let project = fixture.0.join(dirname);
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join(CMAKE_PATH), CMAKE_PROJECT).unwrap();
+    for (output, supplied, code) in [
+        (
+            with_record(
+                doctor_cmake_stdin().current_dir(&fixture.0),
+                b"cmake version 3.20.0\n",
+            ),
+            "3.20.0",
+            0,
+        ),
+        (
+            with_record(
+                doctor_cmake_stdin().arg(&fixture.0),
+                b"cmake version 3.19.99\r\n\r\nCMake suite maintained and supported by Kitware (kitware.com/cmake).\r\n",
+            ),
+            "3.19.99",
+            3,
+        ),
+        (
+            with_record(
+                doctor_cmake_stdin().current_dir(&fixture.0).args(["--", dirname]),
+                CMAKE_STDIN_VERSION,
+            ),
+            "4.1.0",
+            0,
+        ),
+        (
+            with_record(
+                doctor_cmake_stdin().arg(&fixture.0),
+                b"cmake version 4294967295.4294967295.19999999",
+            ),
+            "4294967295.4294967295.19999999",
+            0,
+        ),
+    ] {
+        assert_cmake_report(
+            output,
+            &format!("CMake version supplied via stdin: {supplied}"),
+            "3.20",
+            Some("4.0"),
+            code,
+        );
+    }
+}
+
+#[test]
+fn doctor_cmake_stdin_distinguishes_unknown_and_failed_project_observations() {
+    let fixture = Fixture::new();
+    let run = || with_record(doctor_cmake_stdin().arg(&fixture.0), CMAKE_STDIN_VERSION);
+    for (contents, note) in [
+        (
+            None,
+            "CMakeLists.txt is missing; no cmake_minimum_required(VERSION) declaration was read.",
+        ),
+        (Some("# no command"), "No declaration in CMakeLists.txt."),
+        (
+            Some("cmake_minimum_required(VERSION ${PRIVATE})"),
+            UNSUPPORTED_CMAKE,
+        ),
+    ] {
+        if let Some(contents) = contents {
+            fixture.write(CMAKE_PATH, contents.as_bytes());
+        }
+        let output = run();
+        assert_eq!(output.status.code(), Some(4));
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            output.stdout,
+            format!("CMake version supplied via stdin: 4.1.0\n{note}\nResult: no definitive comparison is possible.\n").as_bytes()
+        );
+    }
+    fixture.write(CMAKE_PATH, b"cmake_minimum_required(VERSION 3.20-private)");
+    assert_doctor_error(
+        run(),
+        1,
+        "CMakeLists.txt: malformed leading CMake declaration",
+    );
+}
+
+#[test]
+fn doctor_cmake_stdin_rejects_bad_input_before_project_io_without_disclosure() {
+    let fixture = Fixture::new();
+    let missing = fixture.0.join("private-missing-root");
+    let run = |record| with_record(doctor_cmake_stdin().arg(&missing), record);
+    for record in [
+        &b""[..],
+        b"cmake version 4.1.0-rc1",
+        b"cmake version 4.1.20261226\n",
+        b"cmake version 4294967296.1.0",
+        b"cmake version 4.1.20000000",
+        b"cmake version 4.1.0-private\r\n",
+        b"cmake version 4.1.0\0private",
+        b"cmake version 4.1.0\xffprivate",
+        b"cmake version 4.1.0\n\nCMake suite maintained and supported by Kitware (kitware.com/cmake).\nprivate",
+        &[b'x'; 256],
+    ] {
+        assert_doctor_error(run(record), 1, "malformed CMake version record from stdin");
+    }
+    assert_doctor_error(
+        run(CMAKE_STDIN_VERSION),
+        1,
+        "cannot inspect directory: not found",
+    );
+
+    let input = fs::File::create(fixture.0.join("write-only-input")).unwrap();
+    let mut command = doctor_cmake_stdin();
+    command.arg(&missing).stdin(input);
+    assert_doctor_error(
+        bounded_output(command),
+        1,
+        "cannot read CMake version from stdin",
+    );
+}
+
+#[test]
+fn doctor_stdin_does_not_read_past_either_overflow_probe() {
+    let fixture = Fixture::new();
+    fixture.write("input", &[b'x'; 1024]);
+    for (mut command, position, diagnostic) in [
+        (
+            doctor_cmake_stdin(),
+            257,
+            "CMake version record from stdin exceeds 256 bytes",
+        ),
+        (
+            doctor_stdin(),
+            141,
+            "Rust compiler version record from stdin exceeds 140 bytes",
+        ),
+    ] {
+        let mut input = fs::File::open(fixture.0.join("input")).unwrap();
+        command
+            .arg(fixture.0.join("private-missing-root"))
+            .stdin(input.try_clone().unwrap());
+        assert_doctor_error(bounded_output(command), 1, diagnostic);
+        assert_eq!(input.stream_position().unwrap(), position);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_cmake_stdin_output_failure_overrides_normal_outcomes() {
+    let fixture = Fixture::new();
+    let run = |record| {
+        fixture.write("input", record);
+        let (_peer, stdout) = disabled_output();
+        let child = doctor_cmake_stdin()
+            .arg(&fixture.0)
+            .stdin(fs::File::open(fixture.0.join("input")).unwrap())
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert_doctor_error(wait_bounded(child), 1, "cannot write report");
+    };
+    run(CMAKE_STDIN_VERSION);
+    fixture.write(CMAKE_PATH, CMAKE_PROJECT);
+    run(CMAKE_STDIN_VERSION);
+    run(b"cmake version 3.19.99");
 }

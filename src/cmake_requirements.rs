@@ -40,6 +40,11 @@ impl Version {
         Self::parse(text)
     }
 
+    pub(crate) fn parse_release(text: &str) -> Option<Self> {
+        let version = Self::parse_argument(text)?;
+        (version.count == 3 && version.components[2] < 20_000_000).then_some(version)
+    }
+
     pub(crate) fn compare(&self, other: &Self) -> Ordering {
         self.components.cmp(&other.components)
     }

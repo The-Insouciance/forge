@@ -1,10 +1,12 @@
-use std::fs::File;
-use std::io::{self, ErrorKind, Read};
+#[cfg(test)]
+use std::io::ErrorKind;
+use std::io::{self, Read};
 
 use crate::cargo_requirements::RustVersion;
+use crate::version_stdin::{self, InputError};
 
 // Prefix (6), version (62), beta suffix (16), metadata (54), CRLF (2).
-const MAX_BYTES: usize = 140;
+pub(crate) const MAX_BYTES: usize = 140;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CompilerVersion {
@@ -12,44 +14,13 @@ pub(crate) enum CompilerVersion {
     UnsupportedChannel(&'static str),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum InputError {
-    Unreadable,
-    Oversized,
-    Malformed,
-}
-
 pub(crate) fn read_stdin(stdin: &io::Stdin) -> Result<CompilerVersion, InputError> {
-    // Bypass Stdin's buffered reader so no bytes beyond the overflow probe are read.
-    #[cfg(unix)]
-    let handle = {
-        use std::os::fd::AsFd;
-        stdin.as_fd().try_clone_to_owned()
-    };
-    #[cfg(windows)]
-    let handle = {
-        use std::os::windows::io::AsHandle;
-        stdin.as_handle().try_clone_to_owned()
-    };
-    let input = File::from(handle.map_err(|_| InputError::Unreadable)?);
-    read_record(input)
+    read_record(version_stdin::unbuffered(stdin)?)
 }
 
-fn read_record(mut input: impl Read) -> Result<CompilerVersion, InputError> {
+fn read_record(input: impl Read) -> Result<CompilerVersion, InputError> {
     let mut bytes = [0; MAX_BYTES + 1];
-    let mut filled = 0;
-    loop {
-        match input.read(&mut bytes[filled..]) {
-            Ok(0) => break,
-            Ok(count) => filled += count,
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return Err(InputError::Unreadable),
-        }
-        if filled > MAX_BYTES {
-            return Err(InputError::Oversized);
-        }
-    }
-    parse_record(&bytes[..filled]).ok_or(InputError::Malformed)
+    parse_record(version_stdin::read_bounded(input, &mut bytes)?).ok_or(InputError::Malformed)
 }
 
 fn parse_record(bytes: &[u8]) -> Option<CompilerVersion> {
