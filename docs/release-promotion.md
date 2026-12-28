@@ -86,8 +86,8 @@ relationship independently. For an older already-produced commit, use its
 retained candidate; a new dispatch targets the current main HEAD.
 
 ~~~sh
-gh workflow run release-candidate.yml --repo The-Insouciance/forge --ref main \
-  -f channel=stable -f ci_run="$ci_run" -f ci_attempt="$ci_attempt"
+gh workflow run release-candidate.yml --repo github.com/The-Insouciance/forge --ref main \
+  -f channel="$channel" -f ci_run="$ci_run" -f ci_attempt="$ci_attempt"
 
 # Bash: substitute the approved input values from the exact workflow runs.
 candidate=(--channel "$channel" --source "$source" --run "$run" --attempt "$attempt"
@@ -126,14 +126,14 @@ does not lock a draft or atomically compare its assets at publication.
 1. An authorized administrator enables
    [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases)
    and confirms `enabled` is true from
-   `gh api repos/The-Insouciance/forge/immutable-releases`. Protect the tag
+   `gh api --hostname github.com repos/The-Insouciance/forge/immutable-releases`. Protect the tag
    namespace against updates and deletion; never move or reuse a release tag.
    If immutability is unavailable, stop. It only applies on publication.
 2. After the read-only rehearsal and exact authorization, create an annotated
    tag for the approved full SHA and push that tag only. Create a **draft**
    using `gh release create "$tag" --draft --verify-tag --notes-file "$notes"`,
    with `--prerelease --latest=false` for beta/nightly. Use
-   `--repo The-Insouciance/forge` explicitly on release commands. Upload the
+   `--repo github.com/The-Insouciance/forge` explicitly on release commands. Upload the
    five staged files to that draft only (`gh release upload` without `--clobber`).
    Record the draft's numeric REST ID (`gh release view "$tag" --json databaseId`).
 3. From the verification session, immediately before publication run the
@@ -154,17 +154,17 @@ does not lock a draft or atomically compare its assets at publication.
 
    ~~~sh
    # Set latest to false for beta/nightly; true only for the intended stable Latest release.
-   gh api --method PATCH "repos/The-Insouciance/forge/releases/$draft_id" \
+   gh api --hostname github.com --method PATCH "repos/The-Insouciance/forge/releases/$draft_id" \
      -F draft=false -f make_latest="$latest" --jq '{id, tag_name, draft, immutable, html_url}'
    ~~~
 
 4. Confirm `immutable` is true and `draft` is false on the resulting release.
    Verify the signed release and each downloaded asset using
    `gh release verify "$tag"` and `gh release verify-asset "$tag" "$file"`
-   (with `--repo The-Insouciance/forge`). GitHub's release attestation is distinct
+   (with `--repo github.com/The-Insouciance/forge`). GitHub's release attestation is distinct
    from the build attestation: it authenticates the published tag, commit and
    assets. Consumers can separately check an archive or inventory with
-   `gh attestation verify FILE --repo The-Insouciance/forge`, pinning the
+   `gh attestation verify FILE --hostname github.com --repo The-Insouciance/forge`, pinning the
    candidate signer workflow, source ref and commit as in the promotion
    verifier. Do not promote any mutable or unverifiable result to an index.
    See [release asset verification](https://cli.github.com/manual/gh_release_verify-asset).

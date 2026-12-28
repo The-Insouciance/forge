@@ -107,12 +107,17 @@ def unpack_bundle(bundle: Path, destination: Path, names: set[str]) -> None:
                 shutil.copyfileobj(stream, output)
 
 
-def download_candidate(selection: Selection, temporary: Path, destination: Path) -> None:
+def candidate_artifact(selection: Selection) -> dict:
     artifacts = pages(f"actions/runs/{selection.run}/artifacts?per_page=100", "artifacts")
     found = [item for item in artifacts if item["name"] == selection.artifact]
     require(len(found) == 1 and found[0]["expired"] is False, "sealed candidate missing, expired, or duplicated")
     item = found[0]
     require(type(item["id"]) is int and item["id"] > 0, "invalid artifact ID")
+    return item
+
+
+def download_candidate(selection: Selection, temporary: Path, destination: Path) -> None:
+    item = candidate_artifact(selection)
     bundle = temporary / "candidate.zip"
     with bundle.open("xb") as output:
         gh("api", "--hostname", "github.com", f"{API}/actions/artifacts/{item['id']}/zip", stdout=output)
@@ -122,7 +127,7 @@ def download_candidate(selection: Selection, temporary: Path, destination: Path)
 
 def verify_attestation(path: Path, selection: Selection) -> list:
     result = gh(
-        "attestation", "verify", str(path.resolve()), "--repo", f"github.com/{REPOSITORY}",
+        "attestation", "verify", str(path.resolve()), "--hostname", "github.com", "--repo", REPOSITORY,
         "--signer-workflow", f"github.com/{REPOSITORY}/{WORKFLOW}", "--signer-digest", selection.source,
         "--source-digest", selection.source, "--source-ref", "refs/heads/main", "--deny-self-hosted-runners",
         "--format", "json", stdout=subprocess.PIPE,
@@ -207,6 +212,7 @@ def check_draft(selection: Selection, directory: Path, draft_id: int, approved_d
     require(tag_commit(selection.tag) == selection.source, "tag does not resolve to the approved source commit")
     assets = pages(f"releases/{draft_id}/assets?per_page=100")
     validate_draft_assets(assets, asset_digests(inventory, digest))
+    candidate_artifact(selection)
 
 
 def seal(selection: Selection, incoming: Path, destination: Path, subjects: Path) -> None:

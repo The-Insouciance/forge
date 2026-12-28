@@ -196,9 +196,14 @@ class PromotionTests(unittest.TestCase):
                 if (attempt, ref) == (2, "refs/heads/main"):
                     self.assertEqual(verify_attestation(self.assets / INVENTORY, selection), [self.statement])
                     arguments = gh.call_args.args
-                    for flag in ("--signer-workflow", "--signer-digest", "--source-digest", "--source-ref",
-                                 "--deny-self-hosted-runners"):
-                        self.assertIn(flag, arguments)
+                    for flag, value in (
+                        ("--hostname", "github.com"), ("--repo", REPOSITORY),
+                        ("--signer-workflow", f"github.com/{REPOSITORY}/{WORKFLOW}"),
+                        ("--signer-digest", selection.source), ("--source-digest", selection.source),
+                        ("--source-ref", "refs/heads/main"),
+                    ):
+                        self.assertEqual(arguments[arguments.index(flag) + 1], value)
+                    self.assertIn("--deny-self-hosted-runners", arguments)
                 else:
                     with self.assertRaisesRegex(ValueError, "exact source ref, run and attempt"):
                         verify_attestation(self.assets / INVENTORY, selection)
@@ -274,12 +279,26 @@ class PromotionTests(unittest.TestCase):
                             (assets, None)):
             with (patch("promote_release.verify_bundle", return_value=(self.inventory, self.digest)),
                   patch("promote_release.api", side_effect=responses),
+                  patch("promote_release.candidate_artifact"),
                   patch("promote_release.pages", return_value=rows)):
                 if error:
                     with self.assertRaisesRegex(ValueError, error):
                         check_draft(self.selection, self.assets, 123, self.digest)
                 else:
                     check_draft(self.selection, self.assets, 123, self.digest)
+
+    def test_prepared_copy_does_not_override_expired_or_deleted_candidate(self):
+        release = {"id": 123, "draft": True, "tag_name": self.selection.tag, "prerelease": True}
+        tag = {"object": {"type": "commit", "sha": self.selection.source}}
+        assets = [{"name": name, "digest": f"sha256:{digest}", "state": "uploaded"}
+                  for name, digest in self.expected.items()]
+        expired = {"id": 456, "name": self.selection.artifact, "expired": True}
+        for artifacts in ([], [expired]):
+            with (patch("promote_release.verify_bundle", return_value=(self.inventory, self.digest)),
+                  patch("promote_release.api", side_effect=[{"enabled": True}, release, tag]),
+                  patch("promote_release.pages", side_effect=[assets, artifacts]),
+                  self.assertRaisesRegex(ValueError, "missing, expired, or duplicated")):
+                check_draft(self.selection, self.assets, 123, self.digest)
 
     def test_mutable_repository_or_wrong_tag_rejected(self):
         release = {"id": 123, "draft": True, "tag_name": self.selection.tag, "prerelease": True}
