@@ -344,7 +344,10 @@ function Invoke-Transaction([string]$Directory, [string]$Target) {
             [IO.File]::Open($claim, 'CreateNew', 'Write', 'None').Dispose()
         }
         # Same-volume NTFS replacement; an in-use exe can cause a safe failure.
-        [IO.File]::Move($command, $active, $hasActive)
+        try { [IO.File]::Move($command, $active, $hasActive) }
+        catch [IO.IOException] {
+            throw "Could not activate Forge. Close running Forge processes and retry. $($_.Exception.Message)"
+        }
         Write-Output "Forge ${Version}: $active"
     } finally { Clear-Stage $stage }
 }

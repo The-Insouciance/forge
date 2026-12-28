@@ -74,6 +74,9 @@ class InstallerTests(unittest.TestCase):
                     warnings.simplefilter("ignore", UserWarning)  # Intentional duplicates.
                     for name, value, kind in members:
                         info = zipfile.ZipInfo(name)
+                        # ZipInfo normalizes Windows separators on construction.
+                        # Preserve deliberately malformed fixture names on disk.
+                        info.filename = name
                         mode = stat.S_IFLNK if kind == "link" else stat.S_IFREG
                         info.create_system = 3
                         info.external_attr = (mode | 0o600) << 16
@@ -168,6 +171,7 @@ class InstallerTests(unittest.TestCase):
             "path-conflict": ("licenses/rust", b"x", "file"),
         }.items():
             with self.subTest(label=label):
+                self.root = self.scratch / f"root-{label}"
                 asset = self.fixture("2.0.0", label=label, extra=(member,))
                 if label == "symlink":
                     expected = "not a regular ZIP member" if WINDOWS else "invalid archive member type"
@@ -176,7 +180,7 @@ class InstallerTests(unittest.TestCase):
                 else:
                     expected = "unsafe archive member path"
                 self.run_installer("install", "2.0.0", asset, success=False, message=expected)
-                self.assertFalse(self.command.exists())
+                self.assertFalse((self.root / "bin" / COMMAND).exists())
                 self.assertFalse((self.scratch / "escaped").exists())
 
     def test_size_and_member_count_limits(self):
@@ -228,7 +232,7 @@ class InstallerTests(unittest.TestCase):
         self.run_installer("install", "1.0.0", first)
         # The CRT read handle allows hashing but does not share deletion.
         with self.command.open("rb"):
-            self.run_installer("update", "1.1.0", second, success=False)
+            self.run_installer("update", "1.1.0", second, success=False, message="could not activate Forge")
             self.assertEqual(self.command.read_bytes(), b"good")
         self.run_installer("reinstall", "1.1.0")
         self.assertEqual(self.command.read_bytes(), b"replacement")
