@@ -2,12 +2,12 @@
 
 import argparse
 from collections import Counter
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
-import re
 import shutil
 import stat
 import subprocess
@@ -16,6 +16,7 @@ import tempfile
 import tomllib
 import zipfile
 
+from release_version import release_version
 from smoke_release import smoke
 from verify_runtime import linux_linkage, macos_linkage, msvc_environment, windows_linkage
 
@@ -106,8 +107,9 @@ def build(target: str, env: dict[str, str] | None, link_map: Path) -> tuple[dict
                                  "--filter-platform", target))
     packages = {package["id"]: package for package in metadata["packages"]}
     forge = packages[metadata["resolve"]["root"]]
-    if forge["name"] != PACKAGE or not re.fullmatch(r"\d+\.\d+\.\d+", forge["version"]):
-        raise RuntimeError("expected the Forge package with a stable Cargo version")
+    if forge["name"] != PACKAGE:
+        raise RuntimeError("expected the Forge package")
+    release_version(forge["version"])
     executable, = (
         Path(item["executable"]) for item in artifacts
         if item["package_id"] == forge["id"] and item["target"]["name"] == "forge"
@@ -152,7 +154,7 @@ def collect_materials(stage: Path, target: str, dependencies: list[dict]) -> lis
             print("License review gap: fs_at@0.2.1 (see licenses/fs_at-0.2.1/REVIEW-NOTE.txt)")
             copy_material(rust_docs / "licenses" / "Apache-2.0.txt",
                           destination / "Apache-2.0.txt")
-            (destination / "REVIEW-NOTE.txt").write_text(FS_AT_NOTICE, encoding="utf-8")
+            (destination / "REVIEW-NOTE.txt").write_text(FS_AT_NOTICE, encoding="utf-8", newline="\n")
             continue
         root = Path(package["manifest_path"]).parent
         for name in CRATE_FILES[identity]:
@@ -162,13 +164,23 @@ def collect_materials(stage: Path, target: str, dependencies: list[dict]) -> lis
 
 def create_archive(archive: Path, stage: Path, names: list[str], windows: bool) -> None:
     if windows:
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
-            for name in names:
-                package.write(stage / name, name)
+        with zipfile.ZipFile(archive, "x") as package:
+            for name in sorted(names):
+                member = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+                member.create_system = 3
+                mode = 0o755 if name == "forge.exe" else 0o644
+                member.external_attr = (stat.S_IFREG | mode) << 16
+                package.writestr(member, (stage / name).read_bytes(), zipfile.ZIP_DEFLATED, 9)
     else:
-        with tarfile.open(archive, "w:gz") as package:
-            for name in names:
-                package.add(stage / name, arcname=name, recursive=False)
+        with (archive.open("xb") as output,
+              gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as compressed,
+              tarfile.open(fileobj=compressed, mode="w|", format=tarfile.USTAR_FORMAT) as package):
+            for name in sorted(names):
+                member = tarfile.TarInfo(name)
+                member.mode = 0o755 if name == "forge" else 0o644
+                with (stage / name).open("rb") as stream:
+                    member.size = os.fstat(stream.fileno()).st_size
+                    package.addfile(member, stream)
 
 
 def extract_archive(archive: Path, destination: Path, names: list[str], windows: bool) -> None:

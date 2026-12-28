@@ -1,28 +1,28 @@
 # Distribution design
 
-This is a design for future release channels and registry delivery, not a
-support policy. [Direct installers](installers.md) consume verified archives;
-no release channel is published. All channels should use the same archive
-format and runtime rules from [release-candidates.md](release-candidates.md). Promote the
-verified bytes for the same version and source SHA, without rebuilding them for
-promotion. Only offer platforms with native verification and redistribution
-clearance for that candidate. The rehearsal matrix is not a support promise;
-macOS Intel remains unverified.
+This is the release channel and registry delivery design, not a support policy.
+No release channel is published. See [canonical promotion](release-promotion.md)
+for the signed inventory, exact Linux musl x64 + ARM64 target set, and the
+authorization gates for turning the verified candidate bytes into immutable
+release assets without a rebuild. All channels use the archive format and
+runtime rules in [release-candidates.md](release-candidates.md). The wider
+rehearsal matrix is not a support promise; Intel macOS remains unverified and
+Windows archives must not be uploaded publicly.
 
 | Channel | Source and version | Promotion |
 | --- | --- | --- |
 | Stable | Explicitly published `vMAJOR.MINOR.PATCH` tag | Maintainer promotion of verified archives for that exact commit and version |
 | Beta | Versioned `vMAJOR.MINOR.PATCH-beta.N` prerelease | Explicit prerelease promotion and opt-in installs; never overwrite a stable asset |
-| Nightly | A validated `main` commit, identified by date and full source SHA | Advance the nightly pointer only after all gates for the advertised targets pass for that SHA; leave it on the previous successful build otherwise |
+| Nightly | A validated `main` commit, identified by UTC committer date and full source SHA | Append an immutable prerelease only after the same gates pass; no moving tag or GitHub Latest alias |
 
 No permanent beta or nightly branch is needed. Rust compiler channels are
 separate from Forge release channels: release builds use the pinned stable
 toolchain and stable features; current Rust beta and nightly can be used to
-detect forward-compatibility regressions. Before implementing promotion,
-support prerelease versions in the archive packager, define an immutable
-version/SHA-to-archive mapping, and authenticate the metadata, including
-checksums. OS minimums advertised for any channel require separate tests on
-those actual OS versions; the build host and compiler floor are not enough.
+detect forward-compatibility regressions. Until the [direct installers](installers.md)
+support prerelease or nightly selection, opt in by verifying and using the
+exact archived executable. OS minimums advertised for any channel require
+separate tests on those actual OS versions; the build host and compiler floor
+are not enough.
 
 ## Implementation order
 

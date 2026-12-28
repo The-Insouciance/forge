@@ -1,26 +1,20 @@
 # Release-candidate rehearsal
 
-On GitHub, a maintainer can run **Actions → Release candidate → Run workflow**
-on `main`, or run `gh workflow run release-candidate.yml --ref main`. The
-workflow must already be on `main` to dispatch it. Ordinary CI runs core
-archive verification on Linux and Windows without uploading archives by
-default. The candidate workflow also runs the [Linux distribution matrix](#linux-distribution-matrix)
-on the exact archive before upload. Local native Apple Silicon is preferred for
-macOS evidence. This workflow creates no release, tag, or registry package.
+For an official Linux candidate, use [canonical promotion's read-only rehearsal](release-promotion.md#read-only-rehearsal)
+on `main`. A maintainer selects a channel and the successful push CI run/attempt
+for that source commit. The workflow runs the [Linux distribution matrix](#linux-distribution-matrix)
+on each exact archive and seals the complete selected set with a signed
+inventory. It does not create a release, tag, or registry package. Individual
+native artifacts can be inspected from the run's **Artifacts** section, but
+only the complete, verified sealed set is eligible for promotion.
 
-Windows archives are built and verified but not uploaded by default. An Actions
-artifact on this public repository is downloadable; select `upload_windows`
-only after verifying the embedded runtime redistribution grant for the toolset
-and SDK actually used. This option does not skip any build or test check.
-
-Open the workflow run to see each job's source SHA, native target, verification,
-and upload result. Download a successful target's artifact from the run's
-**Artifacts** section, or run `gh run download RUN_ID --name ARTIFACT_NAME`.
-Names include the target, source SHA, and run attempt. A successful job uploads
-its files without waiting for the others. Track each intended target at the
-same source SHA. Local evidence must name that SHA, the native target, host OS
-version, and result. Queued, skipped, canceled, or failed jobs do not count;
-macOS Intel remains unverified until a native run succeeds.
+Ordinary CI runs archive verification on Linux and Windows without uploading
+archives by default. Windows ZIPs must not be uploaded to public Actions
+artifacts or Releases while redistribution rights for the exact toolset and SDK
+are unresolved. Rehearse those ZIPs locally or use the existing native CI smoke.
+Use local native Apple Silicon for macOS ARM64 evidence. Local evidence must
+identify source SHA, native target, host OS version and result. Queued, skipped,
+canceled or failed jobs do not count; Intel macOS remains unverified.
 
 ### Bounded observation
 
@@ -63,7 +57,7 @@ the build/run URL and attempt (or local host and build log), source SHA, target,
 archive name, archive SHA-256, executable SHA-256, test OS/image, and result.
 Hosted archives also record their producing workflow run and attempt.
 
-| OS | Canonical targets | Runtime policy |
+| OS | Archive targets (including rehearsal only) | Runtime policy |
 | --- | --- | --- |
 | Linux | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | ELF64 without `PT_INTERP` or `DT_NEEDED`; GNU remains a development target |
 | Windows | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | PE32+ with static MSVC CRT; only reviewed Windows system DLL imports |
@@ -162,8 +156,8 @@ PowerShell architecture, common tool and redist installation indicators, the
 ZIP and executable SHA-256, PE32+ machine type, and extracted CLI behavior with
 an empty PATH. The indicators are safeguards, not proof of the image's history.
 Inbox Windows libraries are allowed; the candidate's reviewed import and
-static CRT evidence comes from packaging that exact executable. The candidate
-workflow and opted-in PR CI use the script without `-CleanImage` and label
+static CRT evidence comes from packaging that exact executable. Opted-in PR
+CI uses the script without `-CleanImage` and labels
 the result as build-system smoke only.
 
 ## Local macOS ARM64 verification
