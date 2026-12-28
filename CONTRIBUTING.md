@@ -6,7 +6,7 @@ All changes to `main` go through pull requests. Branch protection requires an up
 
 Every change needs substantive independent review before merge authorization, even though GitHub requires zero approving reviews. Independent review may be AI-assisted; independent human review is encouraged when available. Additional qualified human review is strongly recommended for security-sensitive changes, especially installation, privilege boundaries, subprocess execution, and environment remediation. Neither passing CI nor AI-assisted review alone proves correctness. Agents may merge only with explicit maintainer authorization and must not approve on anyone else's behalf.
 
-For Rust changes, use Rust 1.100.1 with rustfmt and Clippy, as pinned in `rust-toolchain.toml`, and run these checks before opening a pull request:
+For Rust changes, use the stable compiler, rustfmt and Clippy pinned in `rust-toolchain.toml`, and run these checks before opening a pull request:
 
 ```sh
 cargo fmt --all -- --check
