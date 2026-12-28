@@ -1,8 +1,9 @@
 # Distribution design
 
-This is a design for future delivery, not an implemented installer, update
-channel, or support policy. All channels should use the same archive format and
-runtime rules from [release-candidates.md](release-candidates.md). Promote the
+This is a design for future release channels and registry delivery, not a
+support policy. [Direct installers](installers.md) consume verified archives;
+no release channel is published. All channels should use the same archive
+format and runtime rules from [release-candidates.md](release-candidates.md). Promote the
 verified bytes for the same version and source SHA, without rebuilding them for
 promotion. Only offer platforms with native verification and redistribution
 clearance for that candidate. The rehearsal matrix is not a support promise;
@@ -33,8 +34,8 @@ those actual OS versions; the build host and compiler floor are not enough.
 2. Establish versioned candidate metadata and provenance tied to the exact
    source, workflow and archive digests. Verify provenance before promotion and
    resolve license and redistribution gaps before publishing affected archives.
-3. Implement and test shell and PowerShell installers against verified archives,
-   including PATH conflicts, upgrade, and removal.
+3. Use the [direct installers](installers.md) for verified archives, including
+   side-by-side Foundry use, upgrade, rollback, and removal.
 4. Validate Homebrew and WinGet recipes and their end-to-end install, upgrade
    and uninstall behavior before registry submission.
 
@@ -46,12 +47,12 @@ package identifier alone does not prevent a command collision.
 | Option | Tradeoff |
 | --- | --- |
 | Primary `forge` with conflict detection | Preserves the CLI name and documentation. Use an explicit executable path when another `forge` already resolves; never replace it or change PATH priority silently. |
-| Optional `insouciance-forge` alias | Gives users and scripts a deterministic name alongside Foundry. A second name is opt-in when controlling the install destination; it is not a second binary or a new CLI identity. |
+| Direct installers: `insouciance-forge` | Expose only the collision-safe command in a private bin directory; PATH changes are manual and append-only. |
 | Package-manager command alias | Expose `insouciance-forge` by default when PATH is shared and the manager cannot reliably avoid shadowing. No machine-specific manual intervention is needed for a nonconflicting install. |
 
-Keep `forge` (or `forge.exe`) in every archive. Future shell and PowerShell
-installers should first materialize a versioned private copy. Before adding a
-PATH-facing entry, inspect both the destination (including links) and command
+Keep `forge` (or `forge.exe`) in every archive. The direct installers retain
+versioned private archives and never add a PATH entry. Before adding an entry
+in a future channel, inspect both the destination (including links) and command
 resolution (including aliases/functions and other executable directories).
 Report the conflicting command without executing it. Prefer an explicit
 `insouciance-forge` alias or an absolute path over replacing another package's
@@ -64,5 +65,5 @@ For Homebrew, keep `forge` in the formula's private `libexec` and expose only
 evaluate a unique package ID and a portable alias `insouciance-forge` from a
 ZIP with nested `forge.exe` via the [installer manifest](https://learn.microsoft.com/windows/package-manager/package/manifest).
 Test real command resolution, collisions, upgrades and uninstall for each
-delivery mechanism before offering it. No installer or registry submission is
-part of the runtime portability work.
+delivery mechanism before offering it. No registry submission is authorized
+by the direct installer work.

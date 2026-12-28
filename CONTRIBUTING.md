@@ -60,7 +60,9 @@ Every PR to `main` runs `Formatting`, `Native / Linux x64`,
 without path filters, including documentation-only changes. A new push cancels
 superseded work for that PR; each `main` commit keeps its own run. Linux checks
 GNU development and musl release behavior, including loaderless execution.
-Native jobs verify the archive without uploading it by default. A same-repo
+Native jobs verify the archive and exercise the direct installer against it
+without uploading it by default. Run the [installer tests](docs/installers.md#maintainer-verification)
+locally for installer changes. A same-repo
 PR with the `distribution-compatibility` label can share its Linux archives
 with non-required distribution jobs and run the Windows inbox-tool verifier
 on the next PR CI run. Hosted macOS is not scheduled in routine CI. No shared
