@@ -111,7 +111,9 @@ if ($CleanImage) {
 
 $Archive = (Resolve-Path -LiteralPath $Archive).Path
 $name = [IO.Path]::GetFileName($Archive)
-if ($name -cnotmatch ('\Ainsouciance-forge-([0-9]+\.[0-9]+\.[0-9]+)-' + $target + '\.zip\z')) {
+$number = '(?:0|[1-9][0-9]*)'
+$versionPattern = "$number\.$number\.$number(?:-beta\.$number)?"
+if ($name -cnotmatch ('\Ainsouciance-forge-(' + $versionPattern + ')-' + $target + '\.zip\z')) {
     throw "Unexpected archive name: $name"
 }
 $version = $Matches[1]

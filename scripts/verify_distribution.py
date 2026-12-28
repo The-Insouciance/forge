@@ -13,6 +13,7 @@ import tempfile
 import time
 
 from package_release import PACKAGE, TARGETS, extract_file, sha256, verify_checksum
+from release_version import RELEASE_VERSION
 from smoke_release import smoke
 from verify_runtime import linux_linkage, macos_linkage, output
 
@@ -68,7 +69,7 @@ def verify_archive(archive: Path, source: str, target: str, binary: Path,
         executable = archive_member(members, "forge")
         with package.extractfile(info) as stream:
             metadata = stream.read().decode("ascii")
-        version, = re.findall(r"^Version: (\d+\.\d+\.\d+)$", metadata, re.MULTILINE)
+        version, = re.findall(rf"^Version: ({RELEASE_VERSION})$", metadata, re.MULTILINE)
         for field in (f"Package: {PACKAGE}", f"Source: {source}", f"Target: {target}"):
             if metadata.splitlines().count(field) != 1:
                 raise ValueError(f"archive is missing the expected {field}")

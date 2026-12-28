@@ -3,17 +3,25 @@ name: Release candidate
 on:
   workflow_dispatch:
     inputs:
-      upload_windows:
-        description: Upload Windows archives only after confirming static CRT redistribution rights
-        type: boolean
-        default: false
+      channel:
+        description: Channel identity (nightly uses the committed Cargo version)
+        type: choice
+        options: [stable, beta, nightly]
+        required: true
+      ci_run:
+        description: Successful main push CI run ID for this exact commit
+        type: string
+        required: true
+      ci_attempt:
+        description: Attempt of that CI run (all required jobs in one attempt)
+        type: string
+        default: '1'
+        required: true
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  # A queued runner for one source revision must not block another SHA.
-  group: candidate-${{ github.ref }}-${{ github.sha }}
+  group: candidate-${{ github.ref }}-${{ github.sha }}-${{ inputs.channel }}
   cancel-in-progress: false
 
 defaults:
@@ -22,38 +30,24 @@ defaults:
 
 jobs:
   candidate:
-    name: Candidate / ${{ matrix.platform }}
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    name: Candidate / Linux ${{ matrix.platform }}
+    if: github.repository == 'The-Insouciance/forge' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
     runs-on: ${{ matrix.image }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: Linux x64
+          - platform: x64
             image: ubuntu-24.04
             arch: X64
             target: x86_64-unknown-linux-musl
-          - platform: Linux ARM64
+          - platform: ARM64
             image: ubuntu-24.04-arm
             arch: ARM64
             target: aarch64-unknown-linux-musl
-          - platform: macOS x64
-            image: macos-15-intel
-            arch: X64
-            target: x86_64-apple-darwin
-          - platform: macOS ARM64
-            image: macos-15
-            arch: ARM64
-            target: aarch64-apple-darwin
-          - platform: Windows x64
-            image: windows-2025
-            arch: X64
-            target: x86_64-pc-windows-msvc
-          - platform: Windows ARM64
-            image: windows-11-arm
-            arch: ARM64
-            target: aarch64-pc-windows-msvc
     env:
       RUST_TARGET: ${{ matrix.target }}
     steps:
@@ -67,50 +61,61 @@ jobs:
           target: ${{ matrix.target }}
       - name: Test, package and verify native candidate
         id: candidate
-        run: |
-          case "$RUNNER_OS" in
-            Linux) python3 -B scripts/package_release.py --test --loaderless ;;
-            Windows) python -B scripts/package_release.py --test ;;
-            macOS) python3 -B scripts/package_release.py --test ;;
-            *) printf 'Unsupported runner OS: %s\n' "$RUNNER_OS" >&2; exit 1 ;;
-          esac
+        run: python3 -B scripts/package_release.py --test --loaderless
       - name: Verify native Linux distributions without rebuilding
-        id: distribution
-        if: runner.os == 'Linux'
         env:
           ARCHIVE: ${{ steps.candidate.outputs.archive }}
         run: python3 -B scripts/verify_distribution.py "$ARCHIVE" --source "$GITHUB_SHA"
-      - name: Verify Windows archive using only inbox tools
-        id: windows
-        if: runner.os == 'Windows'
-        shell: powershell
-        env:
-          ARCHIVE: ${{ steps.candidate.outputs.archive }}
-          WIN_ARCH: ${{ matrix.arch == 'X64' && 'x64' || 'arm64' }}
-        run: |
-          ./scripts/verify_windows_distribution.ps1 -Archive $env:ARCHIVE -Source $env:GITHUB_SHA -Architecture $env:WIN_ARCH
       - name: Upload verified archive and checksum
-        id: upload
-        if: runner.os != 'Windows' || inputs.upload_windows
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: insouciance-forge-${{ matrix.target }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          name: native-${{ matrix.target }}-attempt-${{ github.run_attempt }}
           path: |
             ${{ steps.candidate.outputs.archive }}
             ${{ steps.candidate.outputs.checksum }}
           if-no-files-found: error
           compression-level: 0
-      - name: Record target result
-        if: always()
+          retention-days: 14
+
+  seal:
+    name: Seal release inventory
+    needs: candidate
+    if: github.repository == 'The-Insouciance/forge' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*-attempt-${{ github.run_attempt }}
+          path: incoming
+      - name: Seal inventory
         env:
-          VERIFICATION: ${{ steps.candidate.outcome }}
-          DISTRIBUTION: ${{ steps.distribution.outcome }}
-          WINDOWS: ${{ steps.windows.outcome }}
-          UPLOAD: ${{ steps.upload.outcome }}
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel }}
+          CI_RUN: ${{ inputs.ci_run }}
+          CI_ATTEMPT: ${{ inputs.ci_attempt }}
         run: |
-          printf '### %s\n\nSource: `%s`\n\nNative release tests and archive verification: **%s**\n\nArtifact upload: **%s**\n' \
-            "$RUST_TARGET" "$GITHUB_SHA" "$VERIFICATION" "$UPLOAD" >> "$GITHUB_STEP_SUMMARY"
-          case "$RUNNER_OS" in
-            Linux) printf '\nNative Linux distribution matrix: **%s**\n' "$DISTRIBUTION" ;;
-            Windows) printf '\nBuild-system archive smoke: **%s**\n\nClean Windows image: **not verified by this workflow**\n' "$WINDOWS" ;;
-          esac >> "$GITHUB_STEP_SUMMARY"
+          python3 -B scripts/promote_release.py seal --channel "$CHANNEL" --source "$GITHUB_SHA" \
+            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --ci-run "$CI_RUN" --ci-attempt "$CI_ATTEMPT" --assets release-assets
+      - name: Attest exact release assets
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: subjects.sha256
+      - name: Upload sealed candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-inventory-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: release-assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

@@ -25,9 +25,9 @@ class DistributionArchiveTests(unittest.TestCase):
         self.archive = root / f"insouciance-forge-0.1.0-{self.target}.tar.gz"
         self.binary = root / "forge"
 
-    def make_archive(self, *, duplicate=False, bad_fingerprint=False):
+    def make_archive(self, *, duplicate=False, bad_fingerprint=False, version="0.1.0"):
         digest = "0" * 64 if bad_fingerprint else self.fingerprint
-        info = (f"Package: insouciance-forge\nVersion: 0.1.0\nSource: {self.source}\n"
+        info = (f"Package: insouciance-forge\nVersion: {version}\nSource: {self.source}\n"
                 f"Target: {self.target}\nExecutable SHA-256: {digest}\n").encode("ascii")
         members = [("BUILD-INFO.txt", info), ("forge", self.executable_bytes)]
         if duplicate:
@@ -40,6 +40,14 @@ class DistributionArchiveTests(unittest.TestCase):
                 archive.addfile(member, io.BytesIO(content))
         checksum = self.archive.with_name(self.archive.name + ".sha256")
         checksum.write_text(checksum_line(self.archive), encoding="ascii")
+
+    def test_verify_beta_archive(self):
+        version = "0.1.0-beta.3"
+        self.archive = self.archive.with_name(self.archive.name.replace("0.1.0", version))
+        self.make_archive(version=version)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(verify_archive(self.archive, self.source, self.target,
+                                            self.binary, extract=True)[0], version)
 
     def test_verify_extract_and_reject_modified_executable(self):
         self.make_archive()
