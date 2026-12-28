@@ -316,10 +316,16 @@ def main() -> None:
             linkage = linux_linkage(binary, target)
         fingerprint = sha256(binary)
         print(f"Executable SHA-256: {fingerprint}\nNative linkage: {linkage}")
+        workflow = ""
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            run = os.environ["GITHUB_RUN_ID"]
+            attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+            workflow = f"GitHub Actions run: {run}, attempt: {attempt}\n"
+            print(workflow, end="")
         (stage / "BUILD-INFO.txt").write_text(
             f"Package: {PACKAGE}\nVersion: {version}\nSource: {source}\n"
             f"Target: {target}\nRust: {rust['release']} ({rust['commit-hash']})\n"
-            f"Executable SHA-256: {fingerprint}\n"
+            f"Executable SHA-256: {fingerprint}\n{workflow}"
             f"Runtime: {linkage}\n",
             encoding="ascii",
             newline="\n",

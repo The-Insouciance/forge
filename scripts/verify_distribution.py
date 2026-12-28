@@ -30,7 +30,8 @@ test "$(uname -m)" = "$1"
 printf 'Container: %s; kernel: %s; machine: %s\n' "$PRETTY_NAME" "$(uname -r)" "$(uname -m)"
 printf '%s  /candidate/forge\n' "$2" | sha256sum -c -
 cd /candidate
-test "$(PATH= ./forge --version)" = "forge $3"
+version=$(PATH= ./forge --version)
+test "$version" = "forge $3"
 help=$(PATH= ./forge --help)
 case "$help" in *inspect*requirements*doctor*) ;; *) exit 1 ;; esac
 inspect=$(PATH= ./forge inspect)
@@ -44,7 +45,8 @@ test "$requirements" = 'Declared requirements:
     Source: Cargo.toml [package].rust-version
 
 Local environment has not been evaluated.'
-PATH= ./forge doctor --rustc-version 1.85.0
+meets=$(PATH= ./forge doctor --rustc-version 1.85.0)
+case "$meets" in *'meets the declared minimum.'*) ;; *) exit 1 ;; esac
 status=0
 below=$(PATH= ./forge doctor --rustc-version 1.84.0) || status=$?
 test "$status" = 3
@@ -107,8 +109,16 @@ def linux(archive: Path, source: str, images: list[str]) -> None:
     with tempfile.TemporaryDirectory(prefix="forge-distribution-") as directory:
         bundle = Path(directory)
         bundle.chmod(0o755)
-        version, fingerprint, _ = verify_archive(archive, source, target, bundle / "forge",
-                                                 extract=True)
+        version, fingerprint, metadata = verify_archive(archive, source, target, bundle / "forge",
+                                                        extract=True)
+        build_run = re.search(r"^GitHub Actions run: (\d+), attempt: (\d+)$", metadata,
+                              re.MULTILINE)
+        if os.environ.get("GITHUB_ACTIONS") == "true" and (
+            build_run is None or build_run[1] != os.environ["GITHUB_RUN_ID"]
+        ):
+            raise ValueError("expected an archive from this workflow run")
+        producer = build_run[0] if build_run else "Local build"
+        print(producer, flush=True)
         linkage = linux_linkage(bundle / "forge", target)
         print(linkage, flush=True)
         (bundle / "forge").chmod(0o755)
@@ -149,7 +159,7 @@ def linux(archive: Path, source: str, images: list[str]) -> None:
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary).open("a", encoding="utf-8") as stream:
             stream.write(f"### Linux distribution compatibility: {target}\n\n"
-                         f"Source: `{source}` · Archive: `{archive.name}` · "
+                         f"{producer}\n\nSource: `{source}` · Archive: `{archive.name}` · "
                          f"Executable SHA-256: `{fingerprint}`\n\n{linkage}\n\n"
                          "| Image | Result | Time | Image ID |\n| --- | --- | --- | --- |\n"
                          + "\n".join(results) + "\n")

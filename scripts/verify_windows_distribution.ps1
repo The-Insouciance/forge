@@ -159,6 +159,7 @@ try {
     }
 
     Write-Host "Source: $Source; target: $target"
+    $info | Where-Object { $_ -match '^GitHub Actions run: [0-9]+, attempt: [0-9]+$' } | Write-Host
     Write-Host "Archive SHA-256: $digest  $name"
     Write-Host "Executable SHA-256: $exeDigest"
     $fixture = Join-Path $scratch 'fixture'

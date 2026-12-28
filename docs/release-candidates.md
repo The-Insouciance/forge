@@ -61,6 +61,7 @@ commit, executable SHA-256, and linkage inventory. Compare the full archive
 SHA-256 with the trusted build log, not just an accompanying checksum. Record
 the build/run URL and attempt (or local host and build log), source SHA, target,
 archive name, archive SHA-256, executable SHA-256, test OS/image, and result.
+Hosted archives also record their producing workflow run and attempt.
 
 | OS | Canonical targets | Runtime policy |
 | --- | --- | --- |
@@ -126,6 +127,8 @@ non-required distribution jobs download the exact Linux archives from the
 native jobs in that run. No candidate is rebuilt and no Windows artifacts are
 uploaded. A PR run may test a synthetic merge commit: use the source SHA in
 the archive and log, not the PR head SHA, and do not promote the PR archives.
+Retrying a distribution job can reuse an archive from an earlier attempt of
+that run; use the producer attempt recorded in the archive.
 
 ## Clean Windows execution
 
@@ -140,12 +143,18 @@ architecture, not **passed**.
 
 Transfer only the trusted Windows ZIP, checksum, and verifier into the guest,
 in accordance with the Windows redistribution restriction above. With the
-guest offline, run the script from native Windows PowerShell (64-bit), without
-changing its execution policy:
+guest offline, run the script from native Windows PowerShell (64-bit):
 
 ```powershell
 .\verify_windows_distribution.ps1 -Archive C:\path\ARCHIVE.zip -Source FULL_SOURCE_SHA -Architecture x64 -CleanImage 'OS image or snapshot identity'
 ```
+
+If the stock guest has the default `Restricted` policy and the image owner
+permits the test, start a native `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned`
+session for the locally transferred verifier. This [affects only that session
+and its children](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1#use-group-policy-to-manage-script-execution).
+Do not override Group Policy or remove download markings to run the verifier;
+if policy still blocks it, report a blocked test.
 
 Use `-Architecture arm64` on the ARM64 guest. The script checks the machine and
 PowerShell architecture, common tool and redist installation indicators, the
