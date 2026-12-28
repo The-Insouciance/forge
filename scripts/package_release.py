@@ -131,8 +131,12 @@ def collect_materials(stage: Path, target: str, dependencies: list[dict]) -> lis
     copy_material(rust_docs / "COPYRIGHT-library.html", rust / "COPYRIGHT-library.html")
     for name in RUST_LICENSES:
         copy_material(rust_docs / "licenses" / name, rust / "licenses" / name)
+    runtime_notices = ["licenses/compiler-builtins/LICENSE.txt"]
     if target.endswith("-linux-musl"):
-        path = Path("licenses/musl-1.2.5/COPYRIGHT")
+        runtime_notices += ["licenses/musl-1.2.5/COPYRIGHT", "licenses/gcc-crt/NOTICE.txt",
+                            "licenses/llvm-libunwind/LICENSE.TXT"]
+    for name in runtime_notices:
+        path = Path(name)
         copy_material(ROOT / path, stage / path)
 
     identities = []

@@ -1,5 +1,6 @@
 """Inspect native release binaries with the platform's installed tools."""
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -94,14 +95,29 @@ def msvc_environment(target: str) -> tuple[dict[str, str], Path, str]:
         raise RuntimeError(f"missing native MSVC linker or dumpbin: {linker.parent}")
     env[f"CARGO_TARGET_{target.upper().replace('-', '_')}_LINKER"] = str(linker)
     sdk = env["WINDOWSSDKVERSION"].rstrip("\\")
+    ucrt = env["UCRTVERSION"].rstrip("\\")
+    ucrt_dir = Path(env["UNIVERSALCRTSDKDIR"]) / "Lib" / ucrt / "ucrt" / arch
+    lib_dirs = [Path(directory) for directory in env["LIB"].split(";") if directory]
+    fingerprints = []
+    for name, expected in (("libcmt.lib", toolset / "lib" / arch),
+                           ("libvcruntime.lib", toolset / "lib" / arch),
+                           ("libucrt.lib", ucrt_dir)):
+        first = next((directory for directory in lib_dirs if (directory / name).is_file()), None)
+        if first is None or first.resolve() != expected.resolve():
+            raise RuntimeError(f"unexpected library search path for {name}: {first}")
+        with (first / name).open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        fingerprints.append(f"{name} SHA-256: {digest}")
     edition = installation.name
     vs_version = env["VISUALSTUDIOVERSION"]
-    return env, dumpbin, f"Visual Studio {vs_version} {edition}; MSVC {toolset.name}; Windows SDK {sdk}"
+    toolset_info = (f"Visual Studio {vs_version} {edition}; MSVC {toolset.name}; "
+                    f"Windows SDK {sdk}; UCRT {ucrt}")
+    return env, dumpbin, "\n".join([toolset_info, *fingerprints])
 
 
 def windows_linkage(binary: Path, target: str, dumpbin: Path, link_map: Path) -> str:
-    # /IMPORTS lists both the ordinary and delay-load import tables.
-    pe = subprocess.check_output([dumpbin, "/HEADERS", "/IMPORTS", binary],
+    # /DEPENDENTS lists each module name on its own line in both tables.
+    pe = subprocess.check_output([dumpbin, "/HEADERS", "/DEPENDENTS", binary],
                                  text=True, errors="replace")
     machine = "AA64" if target.startswith("aarch64-") else "8664"
     if not re.search(rf"^\s*{machine} machine \(", pe, re.MULTILINE | re.IGNORECASE):
@@ -110,12 +126,7 @@ def windows_linkage(binary: Path, target: str, dumpbin: Path, link_map: Path) ->
         raise RuntimeError("expected PE32+")
     delay_rva, = re.findall(r"^\s*([\da-f]+)\s+\[\s*[\da-f]+\]\s+RVA.*Delay Import Directory",
                             pe, re.MULTILINE | re.IGNORECASE)
-    eager, _, delay = pe.lower().partition("section contains the following delay load imports:")
-    dll_line = r"^\s+([\w.-]+\.dll)\s*$"
-    eager_imports = set(re.findall(dll_line, eager, re.MULTILINE))
-    delay_imports = set(re.findall(dll_line, delay, re.MULTILINE))
-    if not eager_imports or bool(delay_imports) != bool(int(delay_rva, 16)):
-        raise RuntimeError("dumpbin did not enumerate the PE imports")
+    eager_imports, delay_imports = pe_imports(pe, int(delay_rva, 16))
     unreviewed = (eager_imports | delay_imports) - WINDOWS_IMPORTS
     if unreviewed:
         raise RuntimeError(f"non-system or unreviewed PE imports: {', '.join(sorted(unreviewed))}")
@@ -130,3 +141,18 @@ def windows_linkage(binary: Path, target: str, dumpbin: Path, link_map: Path) ->
     return (f"PE32+ {machine}; imports: {', '.join(sorted(eager_imports))}; "
             f"delay imports: {', '.join(sorted(delay_imports)) or 'none'}; "
             f"link-map libraries: {', '.join(sorted(libraries))}")
+
+
+def pe_imports(dump: str, delay_rva: int) -> tuple[set[str], set[str]]:
+    # Match section boundaries, not extensions: a PE can import a module with
+    # spaces in its name or with an extension other than .dll.
+    _, normal, imports = dump.lower().partition("image has the following dependencies:")
+    imports, summary, _ = imports.partition("\n  summary")
+    eager, delay_header, delay = imports.partition("image has the following delay load dependencies:")
+    eager_names = {name.strip() for name in eager.splitlines() if name.strip()}
+    delay_names = {name.strip() for name in delay.splitlines() if name.strip()}
+    if not normal or not summary or not eager_names:
+        raise RuntimeError("dumpbin did not enumerate the PE imports")
+    if bool(delay_header) != bool(delay_rva) or bool(delay_names) != bool(delay_rva):
+        raise RuntimeError("dumpbin did not enumerate the PE imports")
+    return eager_names, delay_names

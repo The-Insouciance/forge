@@ -6,6 +6,11 @@ workflow must already be on `main` to dispatch it. Ordinary CI runs the same
 archive verification without uploading archives. This workflow creates no
 release, tag, or registry package.
 
+Windows archives are built and verified but not uploaded by default. An Actions
+artifact on this public repository is downloadable; select `upload_windows`
+only after verifying the embedded runtime redistribution grant for the toolset
+and SDK actually used. This option does not skip any build or test check.
+
 Open the workflow run to see each job's source SHA, native target, verification,
 and upload result. Download a successful target's artifact from the run's
 **Artifacts** section, or run `gh run download RUN_ID --name ARTIFACT_NAME`.
@@ -67,28 +72,37 @@ toolchain's standard-library copyright report and shipped license texts. Review
 the file inventory when the lockfile or toolchain changes.
 
 **Linux.** The packager uses Rust 1.101.0's self-contained Linux musl inputs,
-not a host glibc or GCC runtime. Rust's [distribution build sources](https://github.com/rust-lang/rust/tree/1.101.0/src/ci/docker)
+not the system glibc or a shared GCC runtime. Rust's [distribution build sources](https://github.com/rust-lang/rust/tree/1.101.0/src/ci/docker)
 use musl 1.2.5 with downstream fixes. The archive includes the full musl
 `COPYRIGHT` from the [musl 1.2.5 source release](https://www.musl-libc.org/releases/musl-1.2.5.tar.gz)
-(MIT and component notices), plus Rust's report and license texts for the
-standard library and its bundled components, including LLVM libunwind and
-compiler builtins. Re-audit the runtime inputs and notices on pin changes.
+(MIT and component notices), Rust's standard-library materials, and the license
+files from the matching [LLVM libunwind](https://github.com/rust-lang/llvm-project/blob/92e03afdfa564c44fe05fac9cc43180df9a9859d/libunwind/LICENSE.TXT)
+and [compiler builtins](https://github.com/rust-lang/rust/blob/1.101.0/library/compiler-builtins/LICENSE.txt)
+sources. The bundled GCC 9.4.0 `crtbegin`/`crtend` startup objects come from
+`crtstuff.c`; the archive identifies these inputs and includes the GPL v3 text
+and GCC Runtime Library Exception 3.1. Re-audit the inputs and these notices
+on pin changes.
 
-**Windows.** `dumpbin /HEADERS /IMPORTS` checks the machine and both import
+**Windows.** `dumpbin /HEADERS /DEPENDENTS` checks the machine and both import
 tables; the PE delay-import directory is checked against the reported delay
 imports. A linker map checks that `libcmt`, `libvcruntime`, and `libucrt` supplied
 objects. The first two come from the selected Visual Studio toolset; the last
-comes from the selected Windows SDK. The archive records the actual edition,
-toolset, SDK, and linked-library inventory. No separate VC Redistributable,
+comes from the UCRT library directory of the Windows SDK. The archive records
+the actual edition, toolset, SDK, UCRT version, and linked-library inventory.
+No separate VC Redistributable,
 SDK file or system DLL is bundled. Microsoft documents these [static CRT
 libraries](https://learn.microsoft.com/en-us/cpp/c-runtime-library/crt-library-features).
 For public redistribution, apply the [license terms](https://visualstudio.microsoft.com/license-terms/)
 and Distributable Code/REDIST lists for the exact Visual Studio installation
 and SDK used, including terms for object code embedded in the executable.
-The [Visual Studio 2022 REDIST list](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution)
-is edition-specific and does not by itself establish rights to every static
-library or to a different toolset. Record the applicable grant and conditions
-before publication; import inspection is not a legal clearance.
+The Mission 006B Windows runners selected Visual Studio Enterprise 18.0
+(Visual Studio 2026), MSVC 14.52.37025 and Windows SDK 10.0.26100.0. The public
+[Visual Studio 2026 REDIST list](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution)
+does not name the three static `.lib` files; it neither establishes rights to
+the embedded objects nor rules out a separate grant. Verify the applicable
+installed terms and lists for both the toolset and SDK before distributing the
+Windows executable. Static linkage only resolves the loader dependency; it
+does not establish redistribution rights. Rebuild to pick up CRT fixes.
 
 Mission 005E's `fs_at` 0.2.1 attribution record is carried forward unchanged:
 the exact crate declares Apache-2.0 and names Robert Collins, but neither the

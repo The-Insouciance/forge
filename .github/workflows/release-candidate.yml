@@ -2,6 +2,11 @@ name: Release candidate
 
 on:
   workflow_dispatch:
+    inputs:
+      upload_windows:
+        description: Upload Windows archives only after confirming static CRT redistribution rights
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -72,6 +77,7 @@ jobs:
           esac
       - name: Upload verified archive and checksum
         id: upload
+        if: runner.os != 'Windows' || inputs.upload_windows
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: insouciance-forge-${{ matrix.target }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
