@@ -29,7 +29,7 @@ def linux_linkage(binary: Path, target: str) -> str:
     return f"ELF64 {machine[arch]}; no PT_INTERP or DT_NEEDED"
 
 
-def macos_linkage(binary: Path, target: str) -> str:
+def macos_linkage(binary: Path, target: str, deployment: str) -> str:
     arch = {"aarch64-apple-darwin": "arm64", "x86_64-apple-darwin": "x86_64"}[target]
     if output("lipo", "-archs", str(binary)) != arch:
         raise RuntimeError(f"expected a thin {arch} Mach-O")
@@ -44,7 +44,6 @@ def macos_linkage(binary: Path, target: str) -> str:
                           for name in imports):
         raise RuntimeError(f"expected only macOS system libraries, got {imports}")
 
-    deployment = output("rustc", "--print=deployment-target", "--target", target).split("=")[1]
     build = output("vtool", "-show-build", str(binary))
     print(build)
     # LC_BUILD_VERSION uses "minos" and can also list a linker version.

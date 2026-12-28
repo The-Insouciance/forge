@@ -82,10 +82,67 @@ jobs:
           cargo build --locked --release --target "$host"
           python3 -B scripts/smoke_release.py "$PWD/target/$host/release/forge"
           cargo test --locked --all-features --release --target "$RUST_TARGET"
-      - name: Verify the native archive without uploading it
+      - name: Verify the native archive
+        id: archive
         run: |
           case "$RUNNER_OS" in
             Linux) python3 -B scripts/package_release.py --loaderless ;;
             Windows) python -B scripts/package_release.py ;;
             *) printf 'Unsupported runner OS: %s\n' "$RUNNER_OS" >&2; exit 1 ;;
           esac
+      - name: Verify Windows archive using only inbox tools
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          ARCHIVE: ${{ steps.archive.outputs.archive }}
+          WIN_ARCH: ${{ matrix.arch == 'X64' && 'x64' || 'arm64' }}
+        run: |
+          ./scripts/verify_windows_distribution.ps1 -Archive $env:ARCHIVE -Source $env:GITHUB_SHA -Architecture $env:WIN_ARCH
+      - name: Share Linux archive with optional distribution checks
+        if: >-
+          runner.os == 'Linux' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(github.event.pull_request.labels.*.name, 'distribution-compatibility')
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compat-${{ matrix.target }}-${{ github.sha }}
+          path: |
+            ${{ steps.archive.outputs.archive }}
+            ${{ steps.archive.outputs.checksum }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  distribution:
+    name: Distribution / Linux ${{ matrix.arch }} (optional)
+    needs: native
+    if: >-
+      !cancelled() &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'distribution-compatibility')
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu-24.04
+            arch: x64
+            target: x86_64-unknown-linux-musl
+          - image: ubuntu-24.04-arm
+            arch: ARM64
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: compat-${{ matrix.target }}-${{ github.sha }}
+          path: candidate
+      - name: Verify native distribution compatibility without rebuilding
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python3 -B scripts/verify_distribution.py candidate/insouciance-forge-*-"$TARGET".tar.gz --source "$GITHUB_SHA"
