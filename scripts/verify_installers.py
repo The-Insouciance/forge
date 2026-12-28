@@ -50,7 +50,7 @@ class InstallerTests(unittest.TestCase):
         self.root = self.scratch / "private root"
         self.foundry = self.scratch / "Foundry"
         self.foundry.mkdir()
-        self.env = dict(os.environ, PATH=str(self.foundry) + os.pathsep + os.environ["PATH"])
+        self.env = dict(os.environ, NO_COLOR="1", PATH=str(self.foundry) + os.pathsep + os.environ["PATH"])
         if not WINDOWS:
             self.env["HOME"] = str(self.scratch)
         self.command = self.root / "bin" / COMMAND
@@ -169,7 +169,13 @@ class InstallerTests(unittest.TestCase):
         }.items():
             with self.subTest(label=label):
                 asset = self.fixture("2.0.0", label=label, extra=(member,))
-                self.run_installer("install", "2.0.0", asset, success=False)
+                if label == "symlink":
+                    expected = "not a regular ZIP member" if WINDOWS else "invalid archive member type"
+                elif label in {"duplicate", "case-folded", "path-conflict"}:
+                    expected = "duplicate member"
+                else:
+                    expected = "unsafe archive member path"
+                self.run_installer("install", "2.0.0", asset, success=False, message=expected)
                 self.assertFalse(self.command.exists())
                 self.assertFalse((self.scratch / "escaped").exists())
 

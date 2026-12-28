@@ -49,9 +49,11 @@ function Assert-PrivateDirectory([string]$Path) {
     # This mask includes write/create, delete/delete-child, ownership and ACL changes.
     $mutation = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
     foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $principal = $rule.IdentityReference.Value
+        # OWNER RIGHTS applies to this object's owner, already checked above.
         if ($rule.AccessControlType -eq 'Allow' -and ([int]$rule.FileSystemRights -band ([int]$mutation -bor 0x50000000)) -and
-            $rule.IdentityReference.Value -notin $trustedOwners) {
-            throw "Directory grants write access outside the owner, Administrators or SYSTEM: $Path"
+            $principal -ne 'S-1-3-4' -and $principal -notin $trustedOwners) {
+            throw "Directory grants write access to an untrusted principal ($principal): $Path"
         }
     }
 }
