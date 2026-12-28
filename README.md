@@ -111,6 +111,9 @@ To compare a plain CMake version banner instead, run a CMake executable you alre
 
 You run CMake; Forge reads only the supplied text and the selected `CMakeLists.txt`. You can also redirect a saved banner. The stdin option accepts a three-component release version with or without the standard Kitware footer. Forge rejects terminal input and needs EOF to confirm the complete record, so a stalled pipe can block. A banner does not prove what is installed or whether its producer succeeded, and meeting the minimum does not verify the build. See the [CMake diagnostic specification](docs/specification.md#cmake-version-diagnostic) for the exact format and limits.
 
-The executable is named `forge`, the same as [Foundry's CLI](https://www.getfoundry.sh/introduction/installation). `cargo run` uses the binary from this checkout rather than a `forge` on your `PATH`.
+[Direct installers](docs/installers.md) can install a verified, prebuilt archive
+as `insouciance-forge` without Rust. There are no published Forge releases yet.
+
+The archive executable is named `forge`, the same as [Foundry's CLI](https://www.getfoundry.sh/introduction/installation). `cargo run` uses the binary from this checkout rather than a `forge` on your `PATH`.
 
 See the [specification](docs/specification.md) for scope and distribution goals, and [CONTRIBUTING.md](CONTRIBUTING.md) for development checks. Forge is licensed under [Apache-2.0](LICENSE).

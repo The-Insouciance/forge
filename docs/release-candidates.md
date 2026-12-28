@@ -255,6 +255,6 @@ notarization. An unsigned Intel candidate is permitted. Only native rehearsals
 are execution evidence; neither cross-builds nor Rosetta establish Intel support.
 
 Rehearsals cover the tested host versions, not all OS releases, distributions,
-or hardware. No stable OS support floor, installer, or update/removal behavior
+or hardware. No stable OS support floor or release channel
 is advertised by this workflow. See [distribution design](distribution.md) for
 future channel and installation decisions.
