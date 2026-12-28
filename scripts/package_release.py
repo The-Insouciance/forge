@@ -1,5 +1,6 @@
 """Build and verify an unpublished native release candidate from a clean checkout."""
 
+import argparse
 from collections import Counter
 import hashlib
 import json
@@ -16,13 +17,14 @@ import tomllib
 import zipfile
 
 from smoke_release import smoke
+from verify_runtime import linux_linkage, macos_linkage, msvc_environment, windows_linkage
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "insouciance-forge"
 TARGETS = {
     "Darwin": {"arm64": "aarch64-apple-darwin", "x86_64": "x86_64-apple-darwin"},
-    "Linux": {"aarch64": "aarch64-unknown-linux-gnu", "x86_64": "x86_64-unknown-linux-gnu"},
+    "Linux": {"aarch64": "aarch64-unknown-linux-musl", "x86_64": "x86_64-unknown-linux-musl"},
     "Windows": {"arm64": "aarch64-pc-windows-msvc", "amd64": "x86_64-pc-windows-msvc"},
 }
 
@@ -81,15 +83,21 @@ def source_sha() -> str:
         raise RuntimeError("release rehearsal requires a clean checkout")
     source = output("git", "rev-parse", "HEAD")
     if os.environ.get("GITHUB_ACTIONS") == "true":
-        if os.environ["GITHUB_REF"] != "refs/heads/main" or source != os.environ["GITHUB_SHA"]:
-            raise RuntimeError("expected the workflow's exact main commit")
+        if source != os.environ["GITHUB_SHA"]:
+            raise RuntimeError("expected the workflow's exact commit")
+        if (os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+                and os.environ["GITHUB_REF"] != "refs/heads/main"):
+            raise RuntimeError("artifact rehearsal must run from main")
     return source
 
 
-def build(target: str) -> tuple[dict, Path, list[dict]]:
+def build(target: str, env: dict[str, str] | None, link_map: Path) -> tuple[dict, Path, list[dict]]:
     # Build output identifies the exact package IDs compiled, including build units.
-    messages = output("cargo", "build", "--locked", "--release", "--target", target,
-                      "--message-format=json-render-diagnostics")
+    command = ["cargo", "build" if env is None else "rustc", "--locked", "--release",
+               "--target", target, "--bin", "forge", "--message-format=json-render-diagnostics"]
+    if env is not None:
+        command += ["--", "-C", f"link-arg=/MAP:{link_map}"]
+    messages = subprocess.check_output(command, cwd=ROOT, env=env, encoding="utf-8")
     artifacts = [
         item for line in messages.splitlines()
         if (item := json.loads(line))["reason"] == "compiler-artifact"
@@ -116,13 +124,16 @@ def copy_material(source: Path, destination: Path) -> None:
     shutil.copyfile(source, destination)
 
 
-def collect_materials(stage: Path, dependencies: list[dict]) -> list[str]:
+def collect_materials(stage: Path, target: str, dependencies: list[dict]) -> list[str]:
     copy_material(ROOT / "LICENSE", stage / "LICENSE")
     rust_docs = Path(output("rustc", "--print", "sysroot")) / "share" / "doc" / "rust"
     rust = stage / "licenses" / "rust"
     copy_material(rust_docs / "COPYRIGHT-library.html", rust / "COPYRIGHT-library.html")
     for name in RUST_LICENSES:
         copy_material(rust_docs / "licenses" / name, rust / "licenses" / name)
+    if target.endswith("-linux-musl"):
+        path = Path("licenses/musl-1.2.5/COPYRIGHT")
+        copy_material(ROOT / path, stage / path)
 
     identities = []
     for package in dependencies:
@@ -143,27 +154,6 @@ def collect_materials(stage: Path, dependencies: list[dict]) -> list[str]:
         for name in CRATE_FILES[identity]:
             copy_material(root / name, destination / name)
     return sorted(identities)
-
-
-def runtime_imports(system: str, binary: Path) -> str:
-    if system == "Darwin":
-        return output("otool", "-L", str(binary))
-    if system == "Linux":
-        return output("readelf", "--program-headers", "--dynamic", str(binary))
-
-    # Use the Visual Studio tools already installed for Rust's MSVC linker.
-    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
-    locations = output(str(vswhere), "-latest", "-products", "*", "-utf8",
-                       "-find", r"VC\Tools\MSVC\**\dumpbin.exe")
-    for location in locations.splitlines():
-        dumpbin = Path(location)
-        if (dumpbin.parent.name, dumpbin.parent.parent.name.lower()) in {
-            ("arm64", "hostarm64"), ("x64", "hostx64")
-        }:
-            # dumpbin may use the Windows console code page for localized output.
-            return subprocess.check_output([dumpbin, "/DEPENDENTS", binary],
-                                           cwd=ROOT, text=True, errors="replace").strip()
-    raise RuntimeError("could not find a runnable Visual Studio dumpbin.exe")
 
 
 def create_archive(archive: Path, stage: Path, names: list[str], windows: bool) -> None:
@@ -220,8 +210,28 @@ def verify_checksum(archive: Path, checksum: Path) -> None:
         raise ValueError("archive SHA-256 checksum mismatch")
 
 
+def loaderless_smoke(binary: Path, version: str, scratch: Path) -> None:
+    # No shell, /lib, /usr, or loader exists inside this root. Drop privileges
+    # before executing even though creating the chroot requires sudo on CI.
+    root = scratch / "no-loader"
+    root.mkdir()
+    shutil.copy2(binary, root / "forge")
+    (root / "Cargo.toml").write_text("[package]\nrust-version = '1.85'\n", encoding="utf-8")
+    command = ["sudo", "-n", "chroot", "--userspec=65534:65534", "--groups=65534",
+               str(root), "/forge"]
+    for args, expected in ((["--version"], f"forge {version}\n"),
+                           (["requirements"], "Declared requirements:\n  Rust >= 1.85.0\n"
+                            "    Source: Cargo.toml [package].rust-version\n\n"
+                            "Local environment has not been evaluated.\n")):
+        result = subprocess.run(command + args, capture_output=True, check=True,
+                                encoding="utf-8", timeout=30)
+        if result.stdout != expected or result.stderr:
+            raise RuntimeError(f"unexpected output in loaderless root: {result}")
+    print(f"Native execution passed ({platform.release()}) in a loaderless root as UID 65534.")
+
+
 def verify(archive: Path, checksum: Path, stage: Path, names: list[str],
-           binary_name: str, version: str, scratch: Path, windows: bool) -> None:
+           binary_name: str, version: str, scratch: Path, windows: bool, loaderless: bool) -> None:
     verify_checksum(archive, checksum)
     corrupt_dir = scratch / "corrupt"
     corrupt_dir.mkdir()
@@ -246,48 +256,67 @@ def verify(archive: Path, checksum: Path, stage: Path, names: list[str],
     if not windows and not binary.stat().st_mode & stat.S_IXUSR:
         raise RuntimeError("archive did not preserve the executable bit")
     smoke(binary, version)
+    print("Extracted executable smoke test passed.")
+    if loaderless:
+        loaderless_smoke(binary, version, scratch)
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--loaderless", action="store_true", help="test Linux using sudo chroot")
+    args = parser.parse_args()
     source = source_sha()
     system = platform.system()
     target = TARGETS[system][platform.machine().lower()]
+    if args.loaderless and system != "Linux":
+        parser.error("--loaderless is only valid on Linux")
     if os.environ.get("GITHUB_ACTIONS") == "true" and target != os.environ["RUST_TARGET"]:
         raise RuntimeError(f"runner platform {target} does not match the matrix target")
     toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))
     rust = dict(line.split(": ", 1) for line in output("rustc", "-vV").splitlines()[1:])
-    if rust["release"] != toolchain["toolchain"]["channel"] or rust["host"] != target:
-        raise RuntimeError(f"expected pinned Rust on {target}, got {rust['release']} on {rust['host']}")
+    host = target.replace("-linux-musl", "-linux-gnu")
+    if rust["release"] != toolchain["toolchain"]["channel"] or rust["host"] != host:
+        raise RuntimeError(f"expected pinned Rust on {host}, got {rust['release']} on {rust['host']}")
     print(f"Source: {source}\nNative target: {target}\nRust: {rust['release']}", flush=True)
-    forge, built_binary, dependencies = build(target)
-    version = forge["version"]
     windows = system == "Windows"
     binary_name = "forge.exe" if windows else "forge"
     extension = "zip" if windows else "tar.gz"
-    name = f"{PACKAGE}-{version}-{target}.{extension}"
 
     temp_base = os.environ.get("RUNNER_TEMP")
     with tempfile.TemporaryDirectory(prefix="forge-candidate-", dir=temp_base) as temporary:
         scratch = Path(temporary).resolve()
+        link_map = scratch / "forge.map"
+        env, dumpbin, toolset = msvc_environment(target) if windows else (None, None, "")
+        forge, built_binary, dependencies = build(target, env, link_map)
+        version = forge["version"]
+        name = f"{PACKAGE}-{version}-{target}.{extension}"
         archive = scratch / name
         checksum = scratch / f"{name}.sha256"
         stage = scratch / "stage"
         stage.mkdir()
-        shutil.copy2(built_binary, stage / binary_name)
+        binary = stage / binary_name
+        shutil.copy2(built_binary, binary)
+        if windows:
+            linkage = f"{toolset}\n{windows_linkage(binary, target, dumpbin, link_map)}"
+        elif system == "Darwin":
+            linkage = macos_linkage(binary, target)
+        else:
+            linkage = linux_linkage(binary, target)
+        print(f"Native linkage: {linkage}")
         (stage / "BUILD-INFO.txt").write_text(
             f"Package: {PACKAGE}\nVersion: {version}\nSource: {source}\n"
-            f"Target: {target}\nRust: {rust['release']}\n",
+            f"Target: {target}\nRust: {rust['release']} ({rust['commit-hash']})\n"
+            f"Runtime: {linkage}\n",
             encoding="ascii",
             newline="\n",
         )
-        identities = collect_materials(stage, dependencies)
+        identities = collect_materials(stage, target, dependencies)
         print("Locked build packages: " + ", ".join(identities))
-        print("Native loader inventory:\n" + runtime_imports(system, stage / binary_name))
         names = sorted(path.relative_to(stage).as_posix() for path in stage.rglob("*")
                        if path.is_file())
         create_archive(archive, stage, names, windows)
         checksum.write_text(checksum_line(archive), encoding="ascii", newline="\n")
-        verify(archive, checksum, stage, names, binary_name, version, scratch, windows)
+        verify(archive, checksum, stage, names, binary_name, version, scratch, windows, args.loaderless)
         if source_sha() != source:
             raise RuntimeError("source changed during rehearsal")
         verified = Path(tempfile.mkdtemp(prefix="forge-verified-", dir=temp_base)).resolve()

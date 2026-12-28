@@ -21,4 +21,8 @@ Native CI covers x64 and ARM64 on macOS, Windows, and Linux. Both hosted macOS j
 
 Additional testing on physical machines, including Windows x64, Arch Linux x64, and Fedora Linux x64, is useful but not required for routine PRs. CI does not establish compatibility with every OS release, distribution, or hardware configuration. Before publishing a stable release that claims support for all six combinations, verify each successfully on native hardware or a native runner. Release artifacts, installation, PATH integration, updates, and removal need separate verification.
 
+Required checks run on every PR to `main` without path filters. A newer push supersedes the older run for that PR; main commits keep their own evidence. The native jobs also verify the release archive locally on each runner, without uploading it. Linux additionally retains the GNU development checks and runs the same suite and release smoke contract with musl. The jobs are short and there is no shared Cargo build cache: a restore/upload cycle has not been shown to save time, and build output depends on the host architecture, target, toolchain and linker settings.
+
+For an identified transient runner or service failure, rerun only the affected job or `gh run rerun RUN_ID --failed` once capacity is restored. Do not rerun passing jobs or repeatedly dispatch equivalent runs for unavailable runners. Keep native Apple Silicon local evidence and leave native Intel open if the hosted Intel job never starts. Neither Rosetta nor a cross-build closes that gate.
+
 Forge is developed with AI-assisted tools. Contributors remain responsible for understanding, reviewing, and testing every change they submit, including generated code and documentation.
