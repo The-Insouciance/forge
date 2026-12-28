@@ -83,14 +83,14 @@ sources. The bundled GCC 9.4.0 `crtbegin`/`crtend` startup objects come from
 and GCC Runtime Library Exception 3.1. Re-audit the inputs and these notices
 on pin changes.
 
-**Windows.** `dumpbin /HEADERS /DEPENDENTS` checks the machine and both import
+**Windows.** `dumpbin /HEADERS` and `/DEPENDENTS` check the machine and both import
 tables; the PE delay-import directory is checked against the reported delay
 imports. A linker map checks that `libcmt`, `libvcruntime`, and `libucrt` supplied
 objects. The first two come from the selected Visual Studio toolset; the last
 comes from the UCRT library directory of the Windows SDK. The archive records
-the actual edition, toolset, SDK, UCRT version, and linked-library inventory.
-No separate VC Redistributable,
-SDK file or system DLL is bundled. Microsoft documents these [static CRT
+the actual edition, toolset, SDK, UCRT version, and hashes of the selected CRT
+libraries. No separate VC Redistributable, SDK file or system DLL is bundled.
+Microsoft documents these [static CRT
 libraries](https://learn.microsoft.com/en-us/cpp/c-runtime-library/crt-library-features).
 For public redistribution, apply the [license terms](https://visualstudio.microsoft.com/license-terms/)
 and Distributable Code/REDIST lists for the exact Visual Studio installation

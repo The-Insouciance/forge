@@ -116,9 +116,9 @@ def msvc_environment(target: str) -> tuple[dict[str, str], Path, str]:
 
 
 def windows_linkage(binary: Path, target: str, dumpbin: Path, link_map: Path) -> str:
-    # /DEPENDENTS lists each module name on its own line in both tables.
-    pe = subprocess.check_output([dumpbin, "/HEADERS", "/DEPENDENTS", binary],
-                                 text=True, errors="replace")
+    # Keep the dumps separate: grouping flags interleaves section headers
+    # with dependency lists, before the Summary terminator on recent MSVC.
+    pe = subprocess.check_output([dumpbin, "/HEADERS", binary], text=True, errors="replace")
     machine = "AA64" if target.startswith("aarch64-") else "8664"
     if not re.search(rf"^\s*{machine} machine \(", pe, re.MULTILINE | re.IGNORECASE):
         raise RuntimeError(f"wrong PE machine for {target}")
@@ -126,7 +126,9 @@ def windows_linkage(binary: Path, target: str, dumpbin: Path, link_map: Path) ->
         raise RuntimeError("expected PE32+")
     delay_rva, = re.findall(r"^\s*([\da-f]+)\s+\[\s*[\da-f]+\]\s+RVA.*Delay Import Directory",
                             pe, re.MULTILINE | re.IGNORECASE)
-    eager_imports, delay_imports = pe_imports(pe, int(delay_rva, 16))
+    dependencies = subprocess.check_output([dumpbin, "/DEPENDENTS", binary],
+                                           text=True, errors="replace")
+    eager_imports, delay_imports = pe_imports(dependencies, int(delay_rva, 16))
     unreviewed = (eager_imports | delay_imports) - WINDOWS_IMPORTS
     if unreviewed:
         raise RuntimeError(f"non-system or unreviewed PE imports: {', '.join(sorted(unreviewed))}")
