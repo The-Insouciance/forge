@@ -204,9 +204,12 @@ def extract_file(stream, path: Path) -> None:
 
 
 def checksum_line(archive: Path) -> str:
-    with archive.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return f"{digest}  {archive.name}\n"
+    return f"{sha256(archive)}  {archive.name}\n"
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def verify_checksum(archive: Path, checksum: Path) -> None:
@@ -307,13 +310,22 @@ def main() -> None:
         if windows:
             linkage = f"{toolset}\n{windows_linkage(binary, target, dumpbin, link_map)}"
         elif system == "Darwin":
-            linkage = macos_linkage(binary, target)
+            deployment = output("rustc", "--print=deployment-target", "--target", target)
+            linkage = macos_linkage(binary, target, deployment.split("=")[1])
         else:
             linkage = linux_linkage(binary, target)
-        print(f"Native linkage: {linkage}")
+        fingerprint = sha256(binary)
+        print(f"Executable SHA-256: {fingerprint}\nNative linkage: {linkage}")
+        workflow = ""
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            run = os.environ["GITHUB_RUN_ID"]
+            attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+            workflow = f"GitHub Actions run: {run}, attempt: {attempt}\n"
+            print(workflow, end="")
         (stage / "BUILD-INFO.txt").write_text(
             f"Package: {PACKAGE}\nVersion: {version}\nSource: {source}\n"
             f"Target: {target}\nRust: {rust['release']} ({rust['commit-hash']})\n"
+            f"Executable SHA-256: {fingerprint}\n{workflow}"
             f"Runtime: {linkage}\n",
             encoding="ascii",
             newline="\n",

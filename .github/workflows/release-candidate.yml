@@ -74,6 +74,21 @@ jobs:
             macOS) python3 -B scripts/package_release.py --test ;;
             *) printf 'Unsupported runner OS: %s\n' "$RUNNER_OS" >&2; exit 1 ;;
           esac
+      - name: Verify native Linux distributions without rebuilding
+        id: distribution
+        if: runner.os == 'Linux'
+        env:
+          ARCHIVE: ${{ steps.candidate.outputs.archive }}
+        run: python3 -B scripts/verify_distribution.py "$ARCHIVE" --source "$GITHUB_SHA"
+      - name: Verify Windows archive using only inbox tools
+        id: windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          ARCHIVE: ${{ steps.candidate.outputs.archive }}
+          WIN_ARCH: ${{ matrix.arch == 'X64' && 'x64' || 'arm64' }}
+        run: |
+          ./scripts/verify_windows_distribution.ps1 -Archive $env:ARCHIVE -Source $env:GITHUB_SHA -Architecture $env:WIN_ARCH
       - name: Upload verified archive and checksum
         id: upload
         if: runner.os != 'Windows' || inputs.upload_windows
@@ -89,7 +104,13 @@ jobs:
         if: always()
         env:
           VERIFICATION: ${{ steps.candidate.outcome }}
+          DISTRIBUTION: ${{ steps.distribution.outcome }}
+          WINDOWS: ${{ steps.windows.outcome }}
           UPLOAD: ${{ steps.upload.outcome }}
         run: |
           printf '### %s\n\nSource: `%s`\n\nNative release tests and archive verification: **%s**\n\nArtifact upload: **%s**\n' \
             "$RUST_TARGET" "$GITHUB_SHA" "$VERIFICATION" "$UPLOAD" >> "$GITHUB_STEP_SUMMARY"
+          case "$RUNNER_OS" in
+            Linux) printf '\nNative Linux distribution matrix: **%s**\n' "$DISTRIBUTION" ;;
+            Windows) printf '\nBuild-system archive smoke: **%s**\n\nClean Windows image: **not verified by this workflow**\n' "$WINDOWS" ;;
+          esac >> "$GITHUB_STEP_SUMMARY"

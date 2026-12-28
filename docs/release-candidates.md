@@ -2,10 +2,11 @@
 
 On GitHub, a maintainer can run **Actions → Release candidate → Run workflow**
 on `main`, or run `gh workflow run release-candidate.yml --ref main`. The
-workflow must already be on `main` to dispatch it. Ordinary CI runs the same
-archive verification on Linux and Windows without uploading archives. Local
-native Apple Silicon is preferred for macOS evidence. This workflow creates no
-release, tag, or registry package.
+workflow must already be on `main` to dispatch it. Ordinary CI runs core
+archive verification on Linux and Windows without uploading archives by
+default. The candidate workflow also runs the [Linux distribution matrix](#linux-distribution-matrix)
+on the exact archive before upload. Local native Apple Silicon is preferred for
+macOS evidence. This workflow creates no release, tag, or registry package.
 
 Windows archives are built and verified but not uploaded by default. An Actions
 artifact on this public repository is downloadable; select `upload_windows`
@@ -56,7 +57,11 @@ the binary on a compatible system. Using the explicit path avoids accidentally
 running an installed Forge or Foundry executable. SHA-256 checks for changed
 bytes; it does not authenticate the archive or the person who built it.
 The archive's `BUILD-INFO.txt` records its source commit, target, Rust compiler
-commit, and linkage inventory.
+commit, executable SHA-256, and linkage inventory. Compare the full archive
+SHA-256 with the trusted build log, not just an accompanying checksum. Record
+the build/run URL and attempt (or local host and build log), source SHA, target,
+archive name, archive SHA-256, executable SHA-256, test OS/image, and result.
+Hosted archives also record their producing workflow run and attempt.
 
 | OS | Canonical targets | Runtime policy |
 | --- | --- | --- |
@@ -85,6 +90,110 @@ pseudo-terminal. The verified archive and checksum are left in a fresh
 temporary directory. Add `--loaderless` on Linux to run the extracted binary
 and a fixture as an unprivileged user in a new chroot with no loader or shared
 libraries; this requires passwordless `sudo` for `chroot` and is mandatory in CI.
+
+## Linux distribution matrix
+
+These are clean official container userspaces on native Linux GitHub runners;
+they share the runner's kernel. No packages are installed in any container and
+no emulation is configured or counted. These are not OS support minimums.
+
+| Image | x64 | ARM64 |
+| --- | --- | --- |
+| Ubuntu `24.04` | Scheduled | Scheduled |
+| Debian `13-slim` | Scheduled | Scheduled |
+| Fedora `44` | Scheduled | Scheduled |
+| Alpine `3.24` | Scheduled | Scheduled |
+| Arch Linux `base` | Scheduled | Not scheduled |
+
+On a matching native Linux host with Docker, GNU `readelf`, and Python 3.11+,
+test a trusted prebuilt archive and its sidecar without Cargo:
+
+```sh
+python3 -B scripts/verify_distribution.py /path/to/ARCHIVE.tar.gz --source FULL_SOURCE_SHA
+```
+
+The verifier checks ELF64, machine type and absence of `PT_INTERP` and
+`DT_NEEDED` on the extracted binary. It checks native runner, Docker server,
+image and container architecture; then it checks that same binary's digest
+inside the offline, unprivileged container before running the CLI with an empty
+PATH. Record the distro version, kernel, image ID and pulled repository digest
+printed for each row. Tags track updates; repeat a specific row with
+`--image IMAGE@sha256:DIGEST` using the recorded repository digest. An
+unavailable image or a failing probe is not a pass.
+
+To opt a same-repo PR into expanded distribution verification, apply the
+`distribution-compatibility` label before its next normal CI run. The two
+non-required distribution jobs download the exact Linux archives from the
+native jobs in that run. The Windows native jobs run the inbox-tool script
+against their own verified ZIPs. No candidate is rebuilt and no Windows
+artifacts are uploaded. A PR run may test a synthetic merge commit: use the
+source SHA in the archive and log, not the PR head SHA, and do not promote
+the PR archives. Retrying a distribution job can reuse an archive from an earlier
+attempt of that run; use the producer attempt recorded in the archive.
+
+## Clean Windows execution
+
+Repeat on a stock native x64 Windows image and a stock native Windows on Arm
+image (a same-architecture VM is fine). Record the image source and digest or
+immutable snapshot ID, Windows edition/build and patch level. Start from a
+fresh snapshot with no Rust, Visual Studio, Windows SDK or external Visual C++
+Redistributable. Do not treat a hosted build runner with an empty PATH or a
+machine cleaned by uninstalling software as a stock image. No host image is
+provisioned by Forge. If none is available, record **unavailable** for that
+architecture, not **passed**.
+
+Transfer only the trusted Windows ZIP, checksum, and verifier into the guest,
+in accordance with the Windows redistribution restriction above. With the
+guest offline, run the script from native Windows PowerShell (64-bit):
+
+```powershell
+.\verify_windows_distribution.ps1 -Archive C:\path\ARCHIVE.zip -Source FULL_SOURCE_SHA -Architecture x64 -CleanImage 'OS image or snapshot identity'
+```
+
+If the stock guest has the default `Restricted` policy and the image owner
+permits the test, start a native `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned`
+session for the locally transferred verifier. This [affects only that session
+and its children](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1#use-group-policy-to-manage-script-execution).
+Do not override Group Policy or remove download markings to run the verifier;
+if policy still blocks it, report a blocked test.
+
+Use `-Architecture arm64` on the ARM64 guest. The script checks the machine and
+PowerShell architecture, common tool and redist installation indicators, the
+ZIP and executable SHA-256, PE32+ machine type, and extracted CLI behavior with
+an empty PATH. The indicators are safeguards, not proof of the image's history.
+Inbox Windows libraries are allowed; the candidate's reviewed import and
+static CRT evidence comes from packaging that exact executable. The candidate
+workflow and opted-in PR CI use the script without `-CleanImage` and label
+the result as build-system smoke only.
+
+## Local macOS ARM64 verification
+
+On Apple Silicon, use a native shell and native Python 3.11+, with Apple's
+command-line tools. Build the candidate once from a clean, trusted checkout
+with `python3 -B scripts/package_release.py --test` or obtain the existing
+candidate for the intended SHA. Verify its checksum and identify its source
+and archive SHA-256 from the build log before extracting.
+
+- For a locally built archive, extract it with `tar -xzf ARCHIVE.tar.gz -C EMPTY_DIRECTORY`.
+- For a browser-downloaded archive, keep its quarantine. Expand it with Finder
+  and Archive Utility in a fresh directory. If the download or extraction
+  does not preserve quarantine, it is not evidence of quarantined execution.
+  Do not clear attributes, re-sign, disable Gatekeeper or use an override.
+
+```sh
+python3 -B scripts/verify_distribution.py /path/to/ARCHIVE.tar.gz \
+  --source FULL_SOURCE_SHA --binary /path/to/extracted/forge
+```
+
+The verifier compares the archive and extracted executable digests, checks the
+thin ARM64 Mach-O, embedded minimum, system libraries and ad-hoc signature,
+and records the host OS, quarantine state and `spctl` execution assessment
+under the existing policy. If a quarantined executable is rejected it is not
+launched. A local unquarantined CLI smoke pass and a rejected assessment are
+both possible; neither proves notarization or a quarantined first launch.
+For first-launch evidence, use a fresh browser download on an unmodified Mac,
+keep quarantine through normal extraction, record the actual launch outcome
+without overriding a block, and report it separately from the assessment.
 
 ## Materials and release limits
 
