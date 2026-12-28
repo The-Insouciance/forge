@@ -121,14 +121,15 @@ printed for each row. Tags track updates; repeat a specific row with
 `--image IMAGE@sha256:DIGEST` using the recorded repository digest. An
 unavailable image or a failing probe is not a pass.
 
-To opt a same-repo PR into this matrix, apply the
+To opt a same-repo PR into expanded distribution verification, apply the
 `distribution-compatibility` label before its next normal CI run. The two
 non-required distribution jobs download the exact Linux archives from the
-native jobs in that run. No candidate is rebuilt and no Windows artifacts are
-uploaded. A PR run may test a synthetic merge commit: use the source SHA in
-the archive and log, not the PR head SHA, and do not promote the PR archives.
-Retrying a distribution job can reuse an archive from an earlier attempt of
-that run; use the producer attempt recorded in the archive.
+native jobs in that run. The Windows native jobs run the inbox-tool script
+against their own verified ZIPs. No candidate is rebuilt and no Windows
+artifacts are uploaded. A PR run may test a synthetic merge commit: use the
+source SHA in the archive and log, not the PR head SHA, and do not promote
+the PR archives. Retrying a distribution job can reuse an archive from an earlier
+attempt of that run; use the producer attempt recorded in the archive.
 
 ## Clean Windows execution
 
@@ -161,9 +162,9 @@ PowerShell architecture, common tool and redist installation indicators, the
 ZIP and executable SHA-256, PE32+ machine type, and extracted CLI behavior with
 an empty PATH. The indicators are safeguards, not proof of the image's history.
 Inbox Windows libraries are allowed; the candidate's reviewed import and
-static CRT evidence comes from packaging that exact executable. The workflow
-uses the script without `-CleanImage` and labels the result as build-system
-smoke only.
+static CRT evidence comes from packaging that exact executable. The candidate
+workflow and opted-in PR CI use the script without `-CleanImage` and label
+the result as build-system smoke only.
 
 ## Local macOS ARM64 verification
 

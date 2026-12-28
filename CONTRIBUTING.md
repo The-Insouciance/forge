@@ -62,9 +62,9 @@ superseded work for that PR; each `main` commit keeps its own run. Linux checks
 GNU development and musl release behavior, including loaderless execution.
 Native jobs verify the archive without uploading it by default. A same-repo
 PR with the `distribution-compatibility` label can share its Linux archives
-with non-required distribution jobs on the next PR CI run. Hosted macOS is
-not scheduled in routine CI. No shared build cache is used; measure restore,
-save and build costs before proposing one.
+with non-required distribution jobs and run the Windows inbox-tool verifier
+on the next PR CI run. Hosted macOS is not scheduled in routine CI. No shared
+build cache is used; measure restore, save and build costs before proposing one.
 
 Inspect the exact PR head's checks once with `gh pr checks PR`. If still in
 progress, make at most one follow-up (within five minutes of starting
