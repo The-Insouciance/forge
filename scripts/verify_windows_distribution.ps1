@@ -70,36 +70,32 @@ function Assert-CleanImage {
 }
 
 function Invoke-Forge([string[]]$Arguments, [int]$ExpectedExit = 0) {
-    $stdout = Join-Path $scratch 'stdout.txt'
-    $stderr = Join-Path $scratch 'stderr.txt'
-    $oldPath = $env:Path
+    $start = [Diagnostics.ProcessStartInfo]::new($binary, ($Arguments -join ' '))
+    $start.WorkingDirectory = $fixture
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $start.EnvironmentVariables['Path'] = ''
+    # Start-Process -PassThru on Windows PowerShell can lose the exit code
+    # when a short-lived process exits before its handle is opened.
+    $process = [Diagnostics.Process]::Start($start)
     try {
-        $env:Path = ''
-        $options = @{
-            FilePath = $binary
-            ArgumentList = $Arguments
-            WorkingDirectory = $fixture
-            RedirectStandardOutput = $stdout
-            RedirectStandardError = $stderr
-            NoNewWindow = $true
-            PassThru = $true
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(30000)) {
+            $process.Kill()
+            throw "Timed out: forge $Arguments"
         }
-        $process = Start-Process @options
-        try {
-            if (-not $process.WaitForExit(30000)) {
-                $process.Kill()
-                throw "Timed out: forge $Arguments"
-            }
-            $errorText = [IO.File]::ReadAllText($stderr)
-            if ($process.ExitCode -ne $ExpectedExit -or $errorText) {
-                throw "forge $Arguments exited $($process.ExitCode) (expected $ExpectedExit): $errorText"
-            }
-        } finally {
-            $process.Dispose()
+        $errorText = $stderr.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne $ExpectedExit -or $errorText) {
+            throw "forge $Arguments exited $($process.ExitCode) (expected $ExpectedExit): $errorText"
         }
-        return [IO.File]::ReadAllText($stdout).Replace("`r`n", "`n")
+        return $stdout.GetAwaiter().GetResult().Replace("`r`n", "`n")
     } finally {
-        $env:Path = $oldPath
+        $process.Dispose()
     }
 }
 

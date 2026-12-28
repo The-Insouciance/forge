@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -132,12 +133,10 @@ def linux(archive: Path, source: str, images: list[str]) -> None:
             try:
                 subprocess.run(["docker", "pull", "--platform", f"linux/{docker_arch}", image],
                                check=True, timeout=180)
-                identity, image_os, image_arch, *digests = output(
-                    "docker", "image", "inspect", "--format",
-                    "{{.Id}} {{.Os}} {{.Architecture}} {{join .RepoDigests \" \"}}",
-                    image, timeout=30,
-                ).split()
-                if (image_os, image_arch) != ("linux", docker_arch) or not digests:
+                inspected, = json.loads(output("docker", "image", "inspect", image, timeout=30))
+                identity = inspected["Id"]
+                digests = inspected.get("RepoDigests")
+                if (inspected["Os"], inspected["Architecture"]) != ("linux", docker_arch) or not digests:
                     raise RuntimeError(f"expected an identified native Linux/{docker_arch} image")
                 print(f"Image ID: {identity}; repository digests: {', '.join(digests)}", flush=True)
                 subprocess.run([
