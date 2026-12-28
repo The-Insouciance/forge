@@ -6,8 +6,8 @@ Closes #<!-- issue number -->
 
 ## Verification
 
-<!-- List checks and platforms actually verified, and anything pending or untested. -->
+<!-- List checks and platforms actually verified, link CI, and note anything pending or untested. -->
 
 ## Review notes
 
-<!-- Note security implications, known limitations, or administrator actions, if any. -->
+<!-- Record independent review and follow-ups, including any remaining blocker or maintainer decision. -->

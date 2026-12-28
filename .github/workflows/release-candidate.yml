@@ -12,7 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: candidate-${{ github.ref }}
+  # A queued runner for one source revision must not block another SHA.
+  group: candidate-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 defaults:
@@ -64,15 +65,13 @@ jobs:
         with:
           arch: ${{ matrix.arch }}
           target: ${{ matrix.target }}
-      - name: Test the native release target
-        run: cargo test --locked --release --all-features --target "$RUST_TARGET" -- --show-output
-      - name: Build, package and verify native candidate
+      - name: Test, package and verify native candidate
         id: candidate
         run: |
           case "$RUNNER_OS" in
-            Linux) python3 -B scripts/package_release.py --loaderless ;;
-            Windows) python -B scripts/package_release.py ;;
-            macOS) python3 -B scripts/package_release.py ;;
+            Linux) python3 -B scripts/package_release.py --test --loaderless ;;
+            Windows) python -B scripts/package_release.py --test ;;
+            macOS) python3 -B scripts/package_release.py --test ;;
             *) printf 'Unsupported runner OS: %s\n' "$RUNNER_OS" >&2; exit 1 ;;
           esac
       - name: Upload verified archive and checksum
@@ -92,5 +91,5 @@ jobs:
           VERIFICATION: ${{ steps.candidate.outcome }}
           UPLOAD: ${{ steps.upload.outcome }}
         run: |
-          printf '### %s\n\nSource: `%s`\n\nArchive verification: **%s**\n\nArtifact upload: **%s**\n' \
+          printf '### %s\n\nSource: `%s`\n\nNative release tests and archive verification: **%s**\n\nArtifact upload: **%s**\n' \
             "$RUST_TARGET" "$GITHUB_SHA" "$VERIFICATION" "$UPLOAD" >> "$GITHUB_STEP_SUMMARY"

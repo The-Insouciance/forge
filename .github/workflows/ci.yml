@@ -29,10 +29,8 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install --no-self-update
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Test release verification helpers
-        run: python3 -B -m unittest discover -s scripts
+      - name: Check formatting and release verification helpers
+        run: python3 -B scripts/check.py quick
 
   native:
     name: Native / ${{ matrix.platform }}
@@ -50,14 +48,6 @@ jobs:
             image: ubuntu-24.04-arm
             arch: ARM64
             target: aarch64-unknown-linux-musl
-          - platform: macOS x64
-            image: macos-15-intel
-            arch: X64
-            target: x86_64-apple-darwin
-          - platform: macOS ARM64
-            image: macos-15
-            arch: ARM64
-            target: aarch64-apple-darwin
           - platform: Windows x64
             image: windows-2025
             arch: X64
@@ -80,20 +70,22 @@ jobs:
       - name: Lint and test the native development target
         run: |
           host=${RUST_TARGET/-linux-musl/-linux-gnu}
-          cargo clippy --locked --all-targets --all-features --target "$host" -- -D warnings
-          cargo test --locked --all-features --target "$host" -- --show-output
+          case "$RUNNER_OS" in
+            Linux) python3 -B scripts/check.py dev --target "$host" ;;
+            Windows) python -B scripts/check.py dev --target "$host" ;;
+            *) printf 'Unsupported runner OS: %s\n' "$RUNNER_OS" >&2; exit 1 ;;
+          esac
       - name: Compare GNU and musl behavior (native Linux)
         if: runner.os == 'Linux'
         run: |
           host=${RUST_TARGET/-linux-musl/-linux-gnu}
           cargo build --locked --release --target "$host"
           python3 -B scripts/smoke_release.py "$PWD/target/$host/release/forge"
-          cargo test --locked --all-features --release --target "$RUST_TARGET" -- --show-output
+          cargo test --locked --all-features --release --target "$RUST_TARGET"
       - name: Verify the native archive without uploading it
         run: |
           case "$RUNNER_OS" in
             Linux) python3 -B scripts/package_release.py --loaderless ;;
             Windows) python -B scripts/package_release.py ;;
-            macOS) python3 -B scripts/package_release.py ;;
             *) printf 'Unsupported runner OS: %s\n' "$RUNNER_OS" >&2; exit 1 ;;
           esac
