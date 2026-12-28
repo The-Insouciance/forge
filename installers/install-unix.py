@@ -92,7 +92,7 @@ def locked(root):
     for parent in reversed(root.parents):
         directory(parent, private=False)
     directory(root)
-    lock = root / ".installer-lock"
+    lock = root / ".insouciance-forge-install-v1.lock"
     if not regular(lock):
         # Ignore the lock so simultaneous initializers can race to acquire it.
         require(all(item == lock for item in root.iterdir()), "installation root is not empty")
@@ -240,7 +240,7 @@ def clear_stage(stage):
 
 def install(args, root, triple):
     with locked(root):
-        stage = root / ".stage"
+        stage = root / ".insouciance-forge-stage"
         clear_stage(stage)
         bins, versions, claims = (root / name for name in ("bin", "versions", "claims"))
         for path in (bins, versions, claims):

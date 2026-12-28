@@ -264,7 +264,7 @@ function Clear-Stage([string]$Path) {
 }
 
 function Invoke-Transaction([string]$Directory, [string]$Target) {
-    $stage = Join-Path $Directory '.stage'
+    $stage = Join-Path $Directory '.insouciance-forge-stage'
     Clear-Stage $stage
     $bin = Join-Path $Directory 'bin'
     $versions = Join-Path $Directory 'versions'
@@ -365,7 +365,7 @@ if ($Action -eq 'uninstall') {
 }
 
 $installRoot = Open-InstallRoot $Root
-$lockPath = Join-Path $installRoot '.installer-lock'
+$lockPath = Join-Path $installRoot '.insouciance-forge-install-v1.lock'
 if (-not (Test-RegularFile $lockPath)) {
     foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($installRoot)) {
         Assert-That ($entry -eq $lockPath) 'Installation root is not empty.'

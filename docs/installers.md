@@ -24,7 +24,8 @@ from a trusted checkout or trusted distribution.
   use the same root on subsequent invocations. Unix requires a private
   directory (0700) and trusted ancestry; Windows requires the root to be
   inside a standard user profile with trusted system-managed ancestors. Writes
-  inside the profile must be limited to the user, SYSTEM and Administrators. Symlinks/junctions in the install location are refused.
+  inside the profile must be limited to the user, SYSTEM and Administrators.
+  Symlinks/junctions in the install location are refused.
   Use a local filesystem, not a shared or synced installation root.
 
 ## Install from a verified archive

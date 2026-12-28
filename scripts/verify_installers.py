@@ -198,7 +198,7 @@ class InstallerTests(unittest.TestCase):
         first = self.fixture("1.0.0", b"good")
         second = self.fixture("1.1.0", b"new")
         self.run_installer("install", "1.0.0", first)
-        stage = self.root / ".stage"
+        stage = self.root / ".insouciance-forge-stage"
         stage.mkdir(mode=0o700)
         (stage / "asset").write_bytes(b"partial download from interrupted process")
         with self.lock_held():
@@ -215,9 +215,21 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.command.read_bytes(), b"good")
         self.run_installer("rollback", "1.0.0")
 
+    @unittest.skipUnless(WINDOWS, "Windows file-sharing semantics")
+    def test_in_use_windows_command_survives_failed_activation(self):
+        first = self.fixture("1.0.0", b"good")
+        second = self.fixture("1.1.0", b"replacement")
+        self.run_installer("install", "1.0.0", first)
+        # The CRT read handle allows hashing but does not share deletion.
+        with self.command.open("rb"):
+            self.run_installer("update", "1.1.0", second, success=False)
+            self.assertEqual(self.command.read_bytes(), b"good")
+        self.run_installer("reinstall", "1.1.0")
+        self.assertEqual(self.command.read_bytes(), b"replacement")
+
     @contextlib.contextmanager
     def lock_held(self):
-        with (self.root / ".installer-lock").open("rb") as file:
+        with (self.root / ".insouciance-forge-install-v1.lock").open("rb") as file:
             if not WINDOWS:
                 import fcntl
                 fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
