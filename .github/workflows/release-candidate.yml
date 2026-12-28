@@ -2,9 +2,18 @@ name: Release candidate
 
 on:
   workflow_dispatch:
+    inputs:
+      upload_windows:
+        description: Upload Windows archives only after confirming static CRT redistribution rights
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: candidate-${{ github.ref }}
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -23,11 +32,11 @@ jobs:
           - platform: Linux x64
             image: ubuntu-24.04
             arch: X64
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
           - platform: Linux ARM64
             image: ubuntu-24.04-arm
             arch: ARM64
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
           - platform: macOS x64
             image: macos-15-intel
             arch: X64
@@ -45,29 +54,30 @@ jobs:
             arch: ARM64
             target: aarch64-pc-windows-msvc
     env:
-      EXPECTED_ARCH: ${{ matrix.arch }}
       RUST_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify runner architecture
-        run: |
-          printf 'Runner architecture: %s (expected %s)\n' "$RUNNER_ARCH" "$EXPECTED_ARCH"
-          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install --no-self-update
+      - uses: ./.github/actions/native-rust
+        with:
+          arch: ${{ matrix.arch }}
+          target: ${{ matrix.target }}
+      - name: Test the native release target
+        run: cargo test --locked --release --all-features --target "$RUST_TARGET" -- --show-output
       - name: Build, package and verify native candidate
         id: candidate
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            python -B scripts/package_release.py
-          else
-            python3 -B scripts/package_release.py
-          fi
+          case "$RUNNER_OS" in
+            Linux) python3 -B scripts/package_release.py --loaderless ;;
+            Windows) python -B scripts/package_release.py ;;
+            macOS) python3 -B scripts/package_release.py ;;
+            *) printf 'Unsupported runner OS: %s\n' "$RUNNER_OS" >&2; exit 1 ;;
+          esac
       - name: Upload verified archive and checksum
         id: upload
+        if: runner.os != 'Windows' || inputs.upload_windows
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: insouciance-forge-${{ matrix.target }}-${{ github.sha }}-attempt-${{ github.run_attempt }}

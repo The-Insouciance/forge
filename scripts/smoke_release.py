@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 
 def smoke(binary: Path, version: str) -> None:
@@ -20,18 +21,19 @@ def smoke(binary: Path, version: str) -> None:
         environment = os.environ.copy()
         environment["PATH"] = ""
 
-        def run(arguments: list[str], expected_status: int = 0) -> str:
+        def run(arguments: list[str], expected_status: int = 0, *,
+                stdin=subprocess.DEVNULL, stderr: bytes = b"") -> str:
             result = subprocess.run(
                 [str(binary), *arguments],
                 cwd=fixture,
                 env=environment,
-                stdin=subprocess.DEVNULL,
+                stdin=stdin,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 check=False,
                 timeout=30,
             )
-            if result.returncode != expected_status or result.stderr:
+            if result.returncode != expected_status or result.stderr != stderr:
                 raise RuntimeError(
                     f"forge {arguments!r}: expected exit {expected_status}, "
                     f"got {result.returncode}; stderr: {result.stderr!r}; "
@@ -71,10 +73,26 @@ def smoke(binary: Path, version: str) -> None:
                 f"Result: the supplied version {outcome} the declared minimum.\n"
                 "This check does not establish buildability or full project compatibility.\n",
             )
+        if os.name == "posix":
+            master, terminal = os.openpty()
+            try:
+                for flag in ("--rustc-version-stdin", "--cmake-version-stdin"):
+                    error = (f"forge doctor: {flag} requires a pipe or redirected input, "
+                             "not a terminal; see forge doctor --help\n")
+                    expect(run(["doctor", flag, str(fixture)], 2, stdin=terminal,
+                               stderr=error.encode("ascii")), "")
+            finally:
+                os.close(terminal)
+                os.close(master)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        raise SystemExit("usage: smoke_release.py ABSOLUTE_EXTRACTED_BINARY VERSION")
-    smoke(Path(sys.argv[1]), sys.argv[2])
-    print("Extracted executable smoke test passed.")
+    if len(sys.argv) not in (2, 3):
+        raise SystemExit("usage: smoke_release.py ABSOLUTE_BINARY [VERSION]")
+    if len(sys.argv) == 3:
+        version = sys.argv[2]
+    else:
+        manifest = Path(__file__).resolve().parents[1] / "Cargo.toml"
+        version = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["version"]
+    smoke(Path(sys.argv[1]), version)
+    print("Release executable smoke test passed.")

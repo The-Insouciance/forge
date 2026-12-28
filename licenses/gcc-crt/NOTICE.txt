@@ -1,0 +1,10 @@
+The Rust 1.101.0 self-contained musl sysroots supply GCC 9.4.0 crtbegin*
+and crtend* startup objects built from libgcc/crtstuff.c:
+https://github.com/gcc-mirror/gcc/blob/releases/gcc-9.4.0/libgcc/crtstuff.c
+
+Copyright (C) 1991-2019 Free Software Foundation, Inc.
+These startup objects are GPL-3.0-or-later with the GCC Runtime Library
+Exception, version 3.1. The license and exception texts are included in
+../rust/licenses/GPL-3.0-or-later.txt and ../rust/licenses/GCC-exception-3.1.txt.
+The archive distributes the linked Forge executable, not the startup objects
+as standalone files.

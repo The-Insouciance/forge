@@ -1,0 +1,31 @@
+name: Native pinned Rust
+description: Check the native host and install the optional Linux musl target
+inputs:
+  arch:
+    description: Expected GitHub runner architecture
+    required: true
+  target:
+    description: Archive target triple
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install pinned Rust and verify native host
+      shell: bash
+      env:
+        EXPECTED_ARCH: ${{ inputs.arch }}
+        RUST_TARGET: ${{ inputs.target }}
+      run: |
+        printf 'Runner architecture: %s (expected %s)\n' "$RUNNER_ARCH" "$EXPECTED_ARCH"
+        test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
+        rustup toolchain install --no-self-update
+        host=${RUST_TARGET/-linux-musl/-linux-gnu}
+        rust_info=$(rustc --version --verbose | tr -d '\r')
+        printf '%s\nTarget: %s\n' "$rust_info" "$RUST_TARGET"
+        release=$(awk -F '"' '/^channel[[:space:]]*=/ { print $2 }' rust-toolchain.toml)
+        [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+        grep -Fx "release: $release" <<< "$rust_info"
+        grep -Fx "host: $host" <<< "$rust_info"
+        if [[ "$host" != "$RUST_TARGET" ]]; then
+          rustup target add "$RUST_TARGET"
+        fi

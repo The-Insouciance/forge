@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  # Cancel superseded PR runs; keep each main SHA's native evidence.
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 defaults:
   run:
     shell: bash
@@ -26,6 +31,8 @@ jobs:
         run: rustup toolchain install --no-self-update
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Test release verification helpers
+        run: python3 -B -m unittest discover -s scripts
 
   native:
     name: Native / ${{ matrix.platform }}
@@ -38,11 +45,11 @@ jobs:
           - platform: Linux x64
             image: ubuntu-24.04
             arch: X64
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
           - platform: Linux ARM64
             image: ubuntu-24.04-arm
             arch: ARM64
-            target: aarch64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
           - platform: macOS x64
             image: macos-15-intel
             arch: X64
@@ -60,37 +67,33 @@ jobs:
             arch: ARM64
             target: aarch64-pc-windows-msvc
     env:
-      EXPECTED_ARCH: ${{ matrix.arch }}
       RUST_TARGET: ${{ matrix.target }}
       CARGO_TARGET_DIR: target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install --no-self-update
-      - name: Verify runner architecture and Rust host
+      - uses: ./.github/actions/native-rust
+        with:
+          arch: ${{ matrix.arch }}
+          target: ${{ matrix.target }}
+      - name: Lint and test the native development target
         run: |
-          printf 'Runner architecture: %s (expected %s)\n' "$RUNNER_ARCH" "$EXPECTED_ARCH"
-          test "$RUNNER_ARCH" = "$EXPECTED_ARCH"
-
-          rust_info=$(rustc --version --verbose | tr -d '\r')
-          printf '%s\nTarget: %s\n' "$rust_info" "$RUST_TARGET"
-          release=$(awk -F '"' '/^channel[[:space:]]*=/ { print $2 }' rust-toolchain.toml)
-          [[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          grep -Fx "release: $release" <<< "$rust_info"
-          grep -Fx "host: $RUST_TARGET" <<< "$rust_info"
-      - name: Lint with Clippy
-        run: cargo clippy --locked --all-targets --all-features --target "$RUST_TARGET" -- -D warnings
-      - name: Run tests
-        run: cargo test --locked --all-features --target "$RUST_TARGET"
-      - name: Build release executable
-        run: cargo build --locked --release --target "$RUST_TARGET"
-      - name: Run native release executable
+          host=${RUST_TARGET/-linux-musl/-linux-gnu}
+          cargo clippy --locked --all-targets --all-features --target "$host" -- -D warnings
+          cargo test --locked --all-features --target "$host" -- --show-output
+      - name: Compare GNU and musl behavior (native Linux)
+        if: runner.os == 'Linux'
         run: |
-          binary="./$CARGO_TARGET_DIR/$RUST_TARGET/release/forge"
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            binary="$binary.exe"
-          fi
-          "$binary" --help
-          "$binary" --version
+          host=${RUST_TARGET/-linux-musl/-linux-gnu}
+          cargo build --locked --release --target "$host"
+          python3 -B scripts/smoke_release.py "$PWD/target/$host/release/forge"
+          cargo test --locked --all-features --release --target "$RUST_TARGET" -- --show-output
+      - name: Verify the native archive without uploading it
+        run: |
+          case "$RUNNER_OS" in
+            Linux) python3 -B scripts/package_release.py --loaderless ;;
+            Windows) python -B scripts/package_release.py ;;
+            macOS) python3 -B scripts/package_release.py ;;
+            *) printf 'Unsupported runner OS: %s\n' "$RUNNER_OS" >&2; exit 1 ;;
+          esac
