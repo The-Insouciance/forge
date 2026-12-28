@@ -190,7 +190,7 @@ A missing file, no declaration, or unsupported leading syntax yields an explanat
 
 ## Distribution goals
 
-The six native candidate targets are `aarch64-apple-darwin` and `x86_64-apple-darwin` (thin, with macOS system libraries), `aarch64-pc-windows-msvc` and `x86_64-pc-windows-msvc` (static CRT, with Windows system imports), and `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl` (fully static). Linux GNU builds remain supported for development. [Release verification](release-candidates.md) checks the resulting binaries; neither the compiler target nor a successful build establishes a minimum supported OS version.
+The [candidate target list](release-candidates.md#verify-and-try-an-archive) is not a support matrix. Routine CI verifies native Linux and Windows on x64 and ARM64; macOS ARM64 is verified locally for relevant changes. macOS Intel remains unverified. Linux GNU builds remain supported for development. Neither a compiler target nor a successful build establishes a minimum supported OS version.
 
 The goal is verifiable precompiled executables available by command name without Rust or Cargo, with clear installation, update, and removal procedures. Homebrew, WinGet, AUR, and Fedora-compatible distribution are future work; there are no installers or published release packages. Maintainers can [rehearse unpublished release candidates](release-candidates.md).
 

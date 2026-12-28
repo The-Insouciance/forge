@@ -1,28 +1,78 @@
 # Contributing to Forge
 
-Start with an issue that defines the problem and scope. Keep changes on a focused feature branch and open a pull request against `main` with a closing reference to the issue. The primary maintainer is [@itssuross](https://github.com/itssuross), who is responsible for correctness and final merge authorization.
+## Issue to pull request
 
-All changes to `main` go through pull requests. Branch protection requires an up-to-date branch, resolved review conversations, and five passing GitHub Actions checks: formatting and native Linux and Windows jobs on x64 and ARM64. Force pushes and branch deletion are blocked without bypasses. Squash is the only merge method, and auto-merge is disabled.
+Start with an issue describing the problem and scope. Implement it on a focused
+feature branch, run the relevant checks, review the full diff before committing,
+and push a PR to `main` with a closing issue reference. When asked to integrate a
+change, carry these routine steps and PR updates through without separate
+approval for each. For independent investigations, use bounded delegation only
+when it saves time; integrate and verify the results yourself.
 
-Every change needs substantive independent review before merge authorization, even though GitHub requires zero approving reviews. Independent review may be AI-assisted; independent human review is encouraged when available. Additional qualified human review is strongly recommended for security-sensitive changes, especially installation, privilege boundaries, subprocess execution, and environment remediation. Neither passing CI nor AI-assisted review alone proves correctness. Agents may merge only with explicit maintainer authorization and must not approve on anyone else's behalf.
+The [specification](docs/specification.md) defines behavior, the
+[architecture](docs/architecture.md) owns design boundaries, and the
+[threat model](docs/threat-model.md) owns security constraints. Use idiomatic
+Rust and justify new dependencies, including their licenses, transitive
+dependencies, and build-time behavior. The
+[release runbook](docs/release-candidates.md) owns archive verification and
+release constraints; [distribution design](docs/distribution.md) owns channel
+policy and the delivery roadmap.
 
-For Rust changes, use the stable compiler, rustfmt and Clippy pinned in `rust-toolchain.toml`, and run these checks before opening a pull request:
+Every change needs substantive independent review before merge. Review may be
+AI-assisted; independent human review is encouraged and qualified human review
+is strongly recommended for security-sensitive changes such as installation,
+privilege boundaries, subprocess execution, and environment remediation.
+Record what was reviewed and resolve findings before asking for merge
+authorization. Passing CI is not a review. Do not approve your own changes or
+approve on someone else's behalf.
 
-```sh
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
-cargo build --locked --release
-```
+The primary maintainer is [@itssuross](https://github.com/itssuross).
+Only merge with explicit maintainer authorization for that PR. The `main`
+ruleset requires an up-to-date PR, resolved review conversations, and the five
+checks below, even though it requires zero approving reviews. Squash is the
+only merge method; auto-merge is disabled. Do not bypass protections, force-push
+protected refs, or delete them.
 
-Exercise the release binary from the build directory when changing CLI behavior, not a `forge` resolved from your regular `PATH`. Tests should not depend on the network, local ecosystem installations, or a contributor's filesystem layout. Report the checks and platforms you actually verified.
+## Verification
 
-Native CI covers x64 and ARM64 on macOS, Windows, and Linux. Both hosted macOS jobs remain configured but are advisory for development merges. For relevant application changes, verify locally on native macOS ARM64. Treat unavailable hosted runners as missing verification, not as implementation failures or passing checks. Known unresolved implementation failures block merging even if the affected check is advisory. Native macOS x64 compatibility has not yet been successfully verified.
+Run from a trusted Forge checkout with rustup (the stable Rust, rustfmt and
+Clippy versions are pinned in `rust-toolchain.toml`) and Python 3.11 or newer.
+Use `python` in place of `python3` on Windows.
 
-Additional testing on physical machines, including Windows x64, Arch Linux x64, and Fedora Linux x64, is useful but not required for routine PRs. CI does not establish compatibility with every OS release, distribution, or hardware configuration. Before publishing a stable release that claims support for all six combinations, verify each successfully on native hardware or a native runner. Release artifacts, installation, PATH integration, updates, and removal need separate verification.
+| When | Command | Coverage |
+| --- | --- | --- |
+| Routine editing | `python3 -B scripts/check.py quick` | Rust formatting and Python release-helper tests |
+| Before opening a PR with Rust changes | `python3 -B scripts/check.py full` | Quick checks, locked Clippy and tests with all features, locked release build |
+| Relevant Rust or packaging changes on macOS | `python3 -B scripts/check.py macos-arm64` | On native Apple Silicon from a clean checkout: quick checks, native Clippy and tests, release tests, and archive verification |
+| Native release rehearsal | See the [release runbook](docs/release-candidates.md#rehearse-locally) | Native release tests, archive, runtime linkage, license inventory, and extracted-binary smoke |
 
-Required checks run on every PR to `main` without path filters. A newer push supersedes the older run for that PR; main commits keep their own evidence. The native jobs also verify the release archive locally on each runner, without uploading it. Linux additionally retains the GNU development checks and runs the same suite and release smoke contract with musl. The jobs are short and there is no shared Cargo build cache: a restore/upload cycle has not been shown to save time, and build output depends on the host architecture, target, toolchain and linker settings.
+Add focused regression coverage when existing tests would miss a failure. Tests
+should not depend on the network, local ecosystem installations, or a
+contributor's filesystem layout. For CLI changes, exercise the actual build
+output, not `forge` from `PATH`. Native Apple Silicon evidence is local and
+should identify the exact commit, OS version and result. Intel macOS is
+unverified; a cross-build or Rosetta result is not native evidence.
 
-For an identified transient runner or service failure, rerun only the affected job or `gh run rerun RUN_ID --failed` once capacity is restored. Do not rerun passing jobs or repeatedly dispatch equivalent runs for unavailable runners. Keep native Apple Silicon local evidence and leave native Intel open if the hosted Intel job never starts. Neither Rosetta nor a cross-build closes that gate.
+### CI and status reporting
 
-Forge is developed with AI-assisted tools. Contributors remain responsible for understanding, reviewing, and testing every change they submit, including generated code and documentation.
+Every PR to `main` runs `Formatting`, `Native / Linux x64`,
+`Native / Linux ARM64`, `Native / Windows x64` and `Native / Windows ARM64`
+without path filters, including documentation-only changes. A new push cancels
+superseded work for that PR; each `main` commit keeps its own run. Linux checks
+GNU development and musl release behavior, including loaderless execution.
+Native jobs verify the archive without uploading it. Hosted macOS is not
+scheduled in routine CI. No shared build cache is used; measure restore, save
+and build costs before proposing one.
+
+Inspect the exact PR head's checks once with `gh pr checks PR`. If still in
+progress, make at most one follow-up (within five minutes of starting
+observation), then record unresolved checks with links rather than watching
+indefinitely. For a diagnosed transient runner or service problem, retry only
+the affected job (or failed jobs once capacity is restored). Fix implementation
+failures before rerunning; a required failure or known unresolved regression
+blocks merge.
+
+Report: what changed, checks and platforms actually verified (with failures,
+pending or unrun checks called out), issue/PR and run links, review outcome,
+and the remaining blocker or next action. Forge contributors remain
+responsible for understanding, testing and reviewing AI-assisted changes.

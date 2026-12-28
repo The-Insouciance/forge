@@ -1,6 +1,6 @@
 # Architecture
 
-Forge is one Rust package, `insouciance-forge`, with a `forge` binary. The CLI parses OS-native arguments, formats reports, and sets exit statuses. Shared filesystem code resolves directory roots and classifies file types. Discovery returns structured observations from a fixed set of direct metadata lookups. It neither reads manifests nor formats output.
+Forge is one Rust package, `insouciance-forge`, with a `forge` binary. Keep it as one package until a concrete need justifies a split; do not add scaffolding for unimplemented features. The CLI parses OS-native arguments, formats reports, and sets exit statuses. Shared filesystem code resolves directory roots and classifies file types. Discovery returns structured observations from a fixed set of direct metadata lookups. It neither reads manifests nor formats output.
 
 The requirements command opens the selected directory and uses a shared bounded reader for four fixed sources: `Cargo.toml`, the Gradle wrapper properties, the Gradle daemon JVM properties, and `CMakeLists.txt`. The reader checks one component at a time, opens nested entries relative to directory handles, and validates opened files before reading. Each source is read and interpreted independently; a failure does not prevent another source from being read. The resulting observations carry source identity and typed declarations, absences, unsupported states, or errors. The CLI alone formats them and assigns exit statuses.
 

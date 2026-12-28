@@ -3,7 +3,8 @@
 On GitHub, a maintainer can run **Actions → Release candidate → Run workflow**
 on `main`, or run `gh workflow run release-candidate.yml --ref main`. The
 workflow must already be on `main` to dispatch it. Ordinary CI runs the same
-archive verification without uploading archives. This workflow creates no
+archive verification on Linux and Windows without uploading archives. Local
+native Apple Silicon is preferred for macOS evidence. This workflow creates no
 release, tag, or registry package.
 
 Windows archives are built and verified but not uploaded by default. An Actions
@@ -15,8 +16,30 @@ Open the workflow run to see each job's source SHA, native target, verification,
 and upload result. Download a successful target's artifact from the run's
 **Artifacts** section, or run `gh run download RUN_ID --name ARTIFACT_NAME`.
 Names include the target, source SHA, and run attempt. A successful job uploads
-its files without waiting for the others. Count each of the six targets at the
-same source SHA; queued, skipped, canceled, or failed jobs do not count.
+its files without waiting for the others. Track each intended target at the
+same source SHA. Local evidence must name that SHA, the native target, host OS
+version, and result. Queued, skipped, canceled, or failed jobs do not count;
+macOS Intel remains unverified until a native run succeeds.
+
+### Bounded observation
+
+Reuse the run for the intended SHA instead of dispatching duplicates. Record
+the run URL and take a job-level snapshot:
+
+```sh
+gh run view RUN_ID --json headSha,url,status,conclusion,jobs --jq '{headSha,url,status,conclusion,jobs:[.jobs[] | {name,status,conclusion}]}'
+```
+
+If work remains, check once more within five minutes of starting observation.
+Do not use an unbounded watcher: job execution timeouts do not bound runner
+allocation. At the cutoff, report queued or running targets as pending, list
+failed or canceled targets separately, and stop observing without canceling
+the run. An empty job list means no per-target evidence is available yet.
+A later handoff can inspect the same run. Verify important missing
+macOS ARM64 evidence locally at the same SHA. Only retry an affected hosted
+job after a diagnosed transient problem has cleared; do not re-dispatch for
+unavailable capacity. Runs for different source SHAs do not block one another
+through workflow concurrency.
 
 ## Verify and try an archive
 
@@ -50,9 +73,11 @@ the musl linker and runtime inputs. On Windows install native MSVC C++ tools
 and the Windows SDK; the packager finds the toolset using `vswhere`. On macOS
 use the Apple command-line tools and leave `MACOSX_DEPLOYMENT_TARGET` unset.
 
-Run `python3 -B scripts/package_release.py` on Unix or
-`python -B scripts/package_release.py` on Windows. The script requires a native
-Rust host, builds with the lockfile, and prints the source commit, linkage
+Run `python3 -B scripts/package_release.py --test` on Unix or
+`python -B scripts/package_release.py --test` on Windows. On Apple Silicon,
+`python3 -B scripts/check.py macos-arm64` also includes the development checks.
+The packager requires a native Rust host, runs the release-profile suite with
+`--test`, builds with the lockfile, and prints the source commit, linkage
 inventory, and output paths. It checks exact archive entries and their checksum,
 rejects a deliberately corrupted copy, and exercises the extracted binary with
 an empty PATH. Unix smoke tests also confirm that both stdin modes reject a

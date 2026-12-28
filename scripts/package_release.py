@@ -267,6 +267,7 @@ def verify(archive: Path, checksum: Path, stage: Path, names: list[str],
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--test", action="store_true", help="run the native release test suite first")
     parser.add_argument("--loaderless", action="store_true", help="test Linux using sudo chroot")
     args = parser.parse_args()
     source = source_sha()
@@ -282,6 +283,9 @@ def main() -> None:
     if rust["release"] != toolchain["toolchain"]["channel"] or rust["host"] != host:
         raise RuntimeError(f"expected pinned Rust on {host}, got {rust['release']} on {rust['host']}")
     print(f"Source: {source}\nNative target: {target}\nRust: {rust['release']}", flush=True)
+    if args.test:
+        subprocess.run(["cargo", "test", "--locked", "--release", "--all-features",
+                        "--target", target], cwd=ROOT, check=True)
     windows = system == "Windows"
     binary_name = "forge.exe" if windows else "forge"
     extension = "zip" if windows else "tar.gz"
