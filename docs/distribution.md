@@ -36,8 +36,9 @@ are not enough.
    resolve license and redistribution gaps before publishing affected archives.
 3. Use the [direct installers](installers.md) for verified archives, including
    side-by-side Foundry use, upgrade, rollback, and removal.
-4. Validate Homebrew and WinGet recipes and their end-to-end install, upgrade
-   and uninstall behavior before registry submission.
+4. Generate [Homebrew and WinGet metadata](package-managers.md) from immutable
+   stable releases. Validate end-to-end install, upgrade and uninstall before
+   separately authorizing registry publication.
 
 ## Command names and side-by-side installation
 
@@ -59,11 +60,8 @@ Report the conflicting command without executing it. Prefer an explicit
 entry, elevating just to claim the name, or silently changing PATH precedence.
 On update/remove, verify ownership and touch only Forge-owned files and links.
 
-For Homebrew, keep `forge` in the formula's private `libexec` and expose only
-`insouciance-forge` in its shared `bin` using the
-[formula symlink support](https://docs.brew.sh/Formula-Cookbook). For WinGet,
-evaluate a unique package ID and a portable alias `insouciance-forge` from a
-ZIP with nested `forge.exe` via the [installer manifest](https://learn.microsoft.com/windows/package-manager/package/manifest).
-Test real command resolution, collisions, upgrades and uninstall for each
-delivery mechanism before offering it. No registry submission is authorized
-by the direct installer work.
+Homebrew keeps `forge` in the formula's private `libexec` and exposes only
+`insouciance-forge` in its shared `bin`. WinGet metadata requests the same
+alias for the nested `forge.exe`; the [WinGet rehearsal and client
+limitations](package-managers.md#winget) explain why that is not sufficient
+to authorize submission.

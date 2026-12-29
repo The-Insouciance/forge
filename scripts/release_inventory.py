@@ -1,14 +1,17 @@
 """Format and validate the sealed Forge release inventory. Never execute its payload."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import tarfile
+import zipfile
 
-from package_release import PACKAGE, RUST_LICENSES, sha256
+from package_release import PACKAGE, RUST_LICENSES, archive_name, sha256
 from release_version import release_version
 
 
@@ -16,28 +19,32 @@ REPOSITORY = "The-Insouciance/forge"
 WORKFLOW = ".github/workflows/release-candidate.yml"
 CI_WORKFLOW = ".github/workflows/ci.yml"
 INVENTORY = "release-inventory.json"
-TARGETS = {
-    "x86_64-unknown-linux-musl": ("x64", "ubuntu-24.04"),
-    "aarch64-unknown-linux-musl": ("ARM64", "ubuntu-24.04-arm"),
-}
 NATIVE_GATES = (
     "Test, package and verify native candidate",
     "Verify native Linux distributions without rebuilding",
     "Upload verified archive and checksum",
 )
+# Only these exact targets may enter the canonical inventory today. Archive reader
+# support for additional formats is not evidence that a target may be promoted.
+TARGETS = {
+    "x86_64-unknown-linux-musl": ("Candidate / Linux x64", "ubuntu-24.04", NATIVE_GATES),
+    "aarch64-unknown-linux-musl": ("Candidate / Linux ARM64", "ubuntu-24.04-arm", NATIVE_GATES),
+}
 SEAL_JOB = "Seal release inventory"
 SEAL_GATES = ("Seal inventory", "Attest exact release assets", "Upload sealed candidate")
 CI_JOBS = (
     "Formatting", "Native / Linux x64", "Native / Linux ARM64",
     "Native / Windows x64", "Native / Windows ARM64",
 )
-REQUIRED_LICENSES = {
+COMMON_LICENSES = {
     "LICENSE", "licenses/rust/COPYRIGHT-library.html", "licenses/compiler-builtins/LICENSE.txt",
-    "licenses/musl-1.2.5/COPYRIGHT", "licenses/gcc-crt/NOTICE.txt",
-    "licenses/llvm-libunwind/LICENSE.TXT",
     *(f"licenses/rust/licenses/{name}" for name in RUST_LICENSES),
 }
+REQUIRED_LICENSES = COMMON_LICENSES | {
+    "licenses/musl-1.2.5/COPYRIGHT", "licenses/gcc-crt/NOTICE.txt", "licenses/llvm-libunwind/LICENSE.TXT",
+}
 SAFE_LICENSE_PATH = re.compile(r"licenses/(?:[a-zA-Z0-9_+.-]+/)*[a-zA-Z0-9_+.-]+")
+WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?", re.IGNORECASE)
 
 
 def require(condition, message: str) -> None:
@@ -48,10 +55,6 @@ def require(condition, message: str) -> None:
 def require_digest(value: str, size: int, label: str) -> None:
     require(isinstance(value, str) and re.fullmatch(rf"[0-9a-f]{{{size}}}", value),
             f"expected full lowercase {label}")
-
-
-def native_job(target: str) -> str:
-    return f"Candidate / Linux {TARGETS[target][0]}"
 
 
 def run_url(run: int, attempt: int) -> str:
@@ -95,7 +98,7 @@ class Selection:
         return f"release-inventory-{self.source}-attempt-{self.attempt}"
 
     def archive(self, target: str) -> str:
-        return f"{PACKAGE}-{self.version}-{target}.tar.gz"
+        return archive_name(self.version, target)
 
 
 def require_files(directory: Path, filenames: set[str]) -> None:
@@ -111,6 +114,20 @@ def filenames(selection: Selection) -> set[str]:
     return archives | {name + ".sha256" for name in archives}
 
 
+@contextmanager
+def archive_members(archive: Path, windows: bool):
+    if windows:
+        with zipfile.ZipFile(archive) as package:
+            entries = ((entry.orig_filename, entry, entry.external_attr >> 16, entry.file_size)
+                       for entry in package.infolist())
+            yield entries, package.open
+    else:
+        with tarfile.open(archive, "r:gz") as package:
+            entries = ((entry.name, entry, stat.S_IFREG | entry.mode if entry.isfile() else 0, entry.size)
+                       for entry in package)
+            yield entries, package.extractfile
+
+
 def read_archive(archive: Path, selection: Selection, target: str, signed_digest: str | None) -> dict:
     digest = sha256(archive)
     require(signed_digest is None or digest == signed_digest, f"{target}: archive SHA-256 differs from inventory")
@@ -118,23 +135,38 @@ def read_archive(archive: Path, selection: Selection, target: str, signed_digest
     expected = f"{digest}  {archive.name}\n".encode("ascii")
     require(sidecar.stat().st_size == len(expected) and sidecar.read_bytes() == expected,
             f"{target}: archive SHA-256 checksum or filename mismatch")
-    with tarfile.open(archive, "r:gz") as package:
+    windows = target.endswith("-windows-msvc")
+    binary = "forge.exe" if windows else "forge"
+    required_licenses = REQUIRED_LICENSES if target.endswith("-linux-musl") else COMMON_LICENSES
+    with archive_members(archive, windows) as (entries, open_member):
         members = {}
-        for member in package:
-            name = member.name
+        for name, member, mode, size in entries:
             require(name not in members, f"{target}: duplicate archive member {name!r}")
-            require(member.isfile() and (name in {"forge", "BUILD-INFO.txt", "LICENSE"} or
-                    (SAFE_LICENSE_PATH.fullmatch(name) and not {".", ".."}.intersection(name.split("/")))),
+            require(name in {binary, "BUILD-INFO.txt", "LICENSE"} or
+                    (SAFE_LICENSE_PATH.fullmatch(name) and not {".", ".."}.intersection(name.split("/"))),
                     f"{target}: unexpected archive member {name!r}")
-            mode = 0o755 if name == "forge" else 0o644
-            require(member.mode == mode and member.size > 0, f"{target}: invalid mode or size for {name!r}")
-            members[name] = member
-        require((REQUIRED_LICENSES | {"forge", "BUILD-INFO.txt"}) <= members.keys(),
+            expected_mode = stat.S_IFREG | (0o755 if name == binary else 0o644)
+            require(mode == expected_mode and size > 0, f"{target}: invalid mode or size for {name!r}")
+            if windows:
+                require(not any(part.endswith(".") or WINDOWS_DEVICE.fullmatch(part)
+                                for part in name.split("/")), f"{target}: unsafe ZIP member {name!r}")
+            members[name] = (member, size)
+        paths = set()
+        files = set()
+        for name in members:
+            path = name.casefold() if windows else name
+            require(path not in files, f"{target}: conflicting archive members for {name!r}")
+            files.add(path)
+            while "/" in path:
+                path = path.rsplit("/", 1)[0]
+                paths.add(path)
+        require(not paths & files, f"{target}: archive file conflicts with a directory")
+        require((required_licenses | {binary, "BUILD-INFO.txt"}) <= members.keys(),
                 f"{target}: missing binary, build metadata or required licenses")
-        require(members["BUILD-INFO.txt"].size <= 16384, f"{target}: BUILD-INFO is too large")
-        with package.extractfile(members["BUILD-INFO.txt"]) as stream:
+        require(members["BUILD-INFO.txt"][1] <= 16384, f"{target}: BUILD-INFO is too large")
+        with open_member(members["BUILD-INFO.txt"][0]) as stream:
             info = stream.read().decode("ascii").splitlines()
-        with package.extractfile(members["forge"]) as stream:
+        with open_member(members[binary][0]) as stream:
             executable = hashlib.file_digest(stream, "sha256").hexdigest()
         for key, value in (
             ("Package", PACKAGE), ("Version", selection.version), ("Source", selection.source),
@@ -144,9 +176,10 @@ def read_archive(archive: Path, selection: Selection, target: str, signed_digest
             require([line for line in info if line.startswith(f"{key}:")] == [f"{key}: {value}"],
                     f"{target}: BUILD-INFO disagrees on {key}")
         materials = []
-        for name in sorted(members.keys() - {"forge", "BUILD-INFO.txt"}):
-            with package.extractfile(members[name]) as stream:
+        for name in sorted(members.keys() - {binary, "BUILD-INFO.txt"}):
+            with open_member(members[name][0]) as stream:
                 materials.append({"path": name, "sha256": hashlib.file_digest(stream, "sha256").hexdigest()})
+    job, image, gates = TARGETS[target]
     return {
         "filename": archive.name,
         "sha256": digest,
@@ -162,8 +195,8 @@ def read_archive(archive: Path, selection: Selection, target: str, signed_digest
             "url": run_url(selection.run, selection.attempt),
         },
         "verification": {
-            "result": "success", "native_job": native_job(target), "runner_image": TARGETS[target][1],
-            "required_steps": list(NATIVE_GATES),
+            "result": "success", "native_job": job, "runner_image": image,
+            "required_steps": list(gates),
         },
         "licensing": {"forge_spdx": "Apache-2.0", "materials": materials},
     }
