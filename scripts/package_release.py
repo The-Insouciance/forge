@@ -219,6 +219,11 @@ def checksum_line(archive: Path) -> str:
     return f"{sha256(archive)}  {archive.name}\n"
 
 
+def archive_name(version: str, target: str) -> str:
+    extension = "zip" if target.endswith("-windows-msvc") else "tar.gz"
+    return f"{PACKAGE}-{version}-{target}.{extension}"
+
+
 def sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -303,7 +308,6 @@ def main() -> None:
                         "--target", target], cwd=ROOT, check=True)
     windows = system == "Windows"
     binary_name = "forge.exe" if windows else "forge"
-    extension = "zip" if windows else "tar.gz"
 
     temp_base = os.environ.get("RUNNER_TEMP")
     with tempfile.TemporaryDirectory(prefix="forge-candidate-", dir=temp_base) as temporary:
@@ -312,7 +316,7 @@ def main() -> None:
         env, dumpbin, toolset = msvc_environment(target) if windows else (None, None, "")
         forge, built_binary, dependencies = build(target, env, link_map)
         version = forge["version"]
-        name = f"{PACKAGE}-{version}-{target}.{extension}"
+        name = archive_name(version, target)
         archive = scratch / name
         checksum = scratch / f"{name}.sha256"
         stage = scratch / "stage"

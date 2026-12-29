@@ -21,7 +21,7 @@ from promote_release import (
 )
 from release_inventory import (
     INVENTORY, NATIVE_GATES, REPOSITORY, REQUIRED_LICENSES, TARGETS, WORKFLOW, Selection,
-    asset_digests, channel_tag, inventory_bytes, make_inventory, native_job, run_url, verify_inventory,
+    asset_digests, channel_tag, inventory_bytes, make_inventory, run_url, verify_inventory,
 )
 
 
@@ -221,7 +221,7 @@ class PromotionTests(unittest.TestCase):
             with self.subTest(key=key), patch("promote_release.api", return_value=dict(run, **{key: value})):
                 with self.assertRaisesRegex(ValueError, key):
                     validate_run(selection.run, selection.attempt, selection.source, WORKFLOW, "workflow_dispatch")
-        name = native_job(self.target)
+        name = TARGETS[self.target][0]
         success = {"status": "completed", "conclusion": "success"}
         steps = [{"name": step, **success} for step in NATIVE_GATES]
         job = {"name": name, "head_sha": selection.source, "run_attempt": selection.attempt,

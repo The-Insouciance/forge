@@ -15,8 +15,8 @@ import zipfile
 
 from package_release import PACKAGE, sha256
 from release_inventory import (
-    CI_JOBS, CI_WORKFLOW, INVENTORY, NATIVE_GATES, REPOSITORY, SEAL_GATES, SEAL_JOB, TARGETS,
-    WORKFLOW, Selection, asset_digests, filenames, inventory_bytes, make_inventory, native_job,
+    CI_JOBS, CI_WORKFLOW, INVENTORY, REPOSITORY, SEAL_GATES, SEAL_JOB, TARGETS,
+    WORKFLOW, Selection, asset_digests, filenames, inventory_bytes, make_inventory,
     require, require_digest, require_files, run_url, verify_inventory,
 )
 
@@ -90,7 +90,7 @@ def validate_ci(selection: Selection) -> None:
 
 def validate_candidate(selection: Selection) -> None:
     validate_run(selection.run, selection.attempt, selection.source, WORKFLOW, "workflow_dispatch")
-    jobs = {native_job(target): NATIVE_GATES for target in TARGETS}
+    jobs = {job: gates for job, _, gates in TARGETS.values()}
     jobs[SEAL_JOB] = SEAL_GATES
     validate_jobs(selection.run, selection.attempt, selection.source, jobs)
 
@@ -178,14 +178,14 @@ def prepare(selection: Selection, destination: Path) -> str:
     return digest
 
 
-def validate_draft_assets(assets: list, expected: dict[str, str]) -> None:
+def validate_release_assets(assets: list, expected: dict[str, str]) -> None:
     names = [asset["name"] for asset in assets]
-    require(len(names) == len(set(names)), "draft contains duplicate assets")
-    require(set(names) == expected.keys(), "draft is incomplete or contains unexpected assets")
+    require(len(names) == len(set(names)), "release contains duplicate assets")
+    require(set(names) == expected.keys(), "release is incomplete or contains unexpected assets")
     for asset in assets:
         name = asset["name"]
         require(asset["state"] == "uploaded" and asset.get("digest") == f"sha256:{expected[name]}",
-                f"draft asset not fully uploaded or wrong SHA-256: {name}")
+                f"release asset not fully uploaded or wrong SHA-256: {name}")
 
 
 def tag_commit(tag: str) -> str:
@@ -211,8 +211,28 @@ def check_draft(selection: Selection, directory: Path, draft_id: int, approved_d
             "wrong draft ID, tag, state or prerelease flag")
     require(tag_commit(selection.tag) == selection.source, "tag does not resolve to the approved source commit")
     assets = pages(f"releases/{draft_id}/assets?per_page=100")
-    validate_draft_assets(assets, asset_digests(inventory, digest))
+    validate_release_assets(assets, asset_digests(inventory, digest))
     candidate_artifact(selection)
+
+
+def verify_published(selection: Selection, directory: Path, release_id: int, approved_digest: str) -> dict:
+    """Bind the verified build bytes to an exact immutable published release."""
+    require_digest(approved_digest, 64, "approved inventory SHA-256")
+    release = api(f"releases/{release_id}")
+    require(release["id"] == release_id and release["draft"] is False and release["immutable"] is True and
+            release["tag_name"] == selection.tag and release["prerelease"] is (selection.channel != "stable"),
+            "wrong release ID, tag, prerelease flag, or release is not published and immutable")
+    require(tag_commit(selection.tag) == selection.source, "tag does not resolve to the approved source commit")
+    validate_ci(selection)
+    validate_candidate(selection)
+    inventory, digest = verify_bundle(directory, selection)
+    require(digest == approved_digest, "inventory differs from approved SHA-256")
+    assets = pages(f"releases/{release_id}/assets?per_page=100")
+    validate_release_assets(assets, asset_digests(inventory, digest))
+    # The release attestation independently binds this exact inventory to the published tag.
+    gh("release", "verify-asset", selection.tag, str((directory / INVENTORY).resolve()),
+       "--repo", f"github.com/{REPOSITORY}", stdout=subprocess.DEVNULL)
+    return inventory
 
 
 def seal(selection: Selection, incoming: Path, destination: Path, subjects: Path) -> None:
